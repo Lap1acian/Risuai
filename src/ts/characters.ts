@@ -2,18 +2,17 @@ import { get, writable } from "svelte/store";
 import { saveImage, setDatabase, type character, type Chat, defaultSdDataFunc, type loreBook, getDatabase, getCharacterByIndex, setCharacterByIndex } from "./storage/database.svelte";
 import { alertAddCharacter, alertConfirm, alertError, alertNormal, alertSelect, alertStore, alertWait } from "./alert";
 import { language } from "../lang";
-import { decode as decodeMsgpack } from "msgpackr";
-import { checkNullish, findCharacterbyId, getUserName, selectMultipleFile, selectSingleFile, sleep } from "./util";
-import { v4 as uuidv4 } from 'uuid';
+import { checkNullish, findCharacterbyId, getUserName, selectMultipleFile, selectSingleFile } from "./util";
+import { v4 as uuidv4, v4 } from 'uuid';
+import { getImageType } from "./media";
 import { MobileGUIStack, OpenRealmStore, selectedCharID } from "./stores.svelte";
-import { checkCharOrder, downloadFile, getFileSrc } from "./globalApi.svelte";
-import { reencodeImage } from "./process/files/image";
+import { AppendableBuffer, changeChatTo, checkCharOrder, downloadFile, getFileSrc, requiresFullEncoderReload } from "./globalApi.svelte";
 import { updateInlayScreen } from "./process/inlayScreen";
-import { PngChunk } from "./pngChunk";
-import { parseMarkdownSafe } from "./parser.svelte";
+import { parseMarkdownSafe } from "./parser/parser.svelte";
 import { translateHTML } from "./translator/translator";
 import { doingChat } from "./process/index.svelte";
 import { importCharacter } from "./characterCards";
+import { PngChunk } from "./pngChunk";
 
 export function createNewCharacter() {
     let db = getDatabase()
@@ -34,7 +33,9 @@ export function createNewGroup(){
             note: '',
             name: 'Chat 1',
             localLore: []
-        }],        chatPage: 0,
+        }],
+        chatFolders: [],
+        chatPage: 0,
         viewScreen: 'none',
         globalLore: [],
         characters: [],
@@ -54,6 +55,16 @@ export function createNewGroup(){
 }
 
 export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgcss') {
+    const db = getDatabase()
+    
+    // Return placeholder when hideAllImages is enabled
+    if(db.hideAllImages){
+        if(type === 'plain'){
+            return '/none.webp'
+        }
+        return ''  // For CSS types, return empty to show default ? icon
+    }
+    
     if(!loc || loc === ''){
         if(type ==='css'){
             return ''
@@ -67,7 +78,7 @@ export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgc
     else if(type ==='css'){
         return `background: url("${filesrc}");background-size: cover;`
     }
-    else if(type ='lgcss'){
+    else if(type === 'lgcss'){
         return `background: url("${filesrc}");background-size: cover;height: 10.66rem;`
 
     }
@@ -84,7 +95,41 @@ export async function selectCharImg(charIndex:number) {
     }
     const img = selected.data
     let db = getDatabase()
-    const imgp = await saveImage(await reencodeImage(img))
+
+    const type = getImageType(img)
+
+    try {
+        if(type === 'PNG' && db.characters[charIndex].type === 'character'){
+            const gen = PngChunk.readGenerator(img)
+            const allowedChunk = [
+                'parameters', 'Comment', 'Title', 'Description', 'Author', 'Software', 'Source', 'Disclaimer', 'Warning', 'Copyright',
+            ]
+            for await (const chunk of gen){
+                if(chunk instanceof AppendableBuffer){
+                    continue
+                }
+                if(!chunk){
+                    continue
+                }
+                if(chunk.value.length > 20_000){
+                    continue
+                }
+                if(allowedChunk.includes(chunk.key)){
+                    console.log(chunk.key, chunk.value)
+                    db.characters[charIndex].extentions ??= {}
+                    db.characters[charIndex].extentions.pngExif ??= {}
+                    db.characters[charIndex].extentions.pngExif[chunk.key] = chunk.value
+                }
+            }
+            console.log(db.characters[charIndex].extentions)
+        }   
+    } catch (error) {
+        console.error(error)
+    }
+
+
+
+    const imgp = await saveImage(img)
     dumpCharImage(charIndex)
     db.characters[charIndex].image = imgp
     setDatabase(db)
@@ -144,7 +189,7 @@ export async function addCharEmotion(charId:number) {
     addingEmotion.set(false)
 }
 
-export async function rmCharEmotion(charId:number, emotionId:number) {
+export function rmCharEmotion(charId:number, emotionId:number) {
     let db = getDatabase()
     let dbChar = db.characters[charId]
     if(dbChar.type !== 'group'){
@@ -184,10 +229,15 @@ export async function exportChat(page:number){
         }
 
         if(mode === '0'){
+            let folders = []
+            if(chat.folderId) {
+                folders = db.characters[selectedID].chatFolders?.filter(f => f.id === chat.folderId)
+            }
             const stringl = Buffer.from(JSON.stringify({
                 type: 'risuChat',
-                ver: 1,
-                data: chat
+                ver: 2,
+                data: chat,
+                folders: folders
             }), 'utf-8')
     
             await downloadFile(`${char.name}_${date}_chat`.replace(/[<>:"/\\|?*\.\,]/g, "") + '.json', stringl)
@@ -290,7 +340,7 @@ export async function exportChat(page:number){
                     </tr>
                     ${chatContentHTML}
                 </table>
-                <p>Chat from RisuAI</p>
+                <p>Chat from Risuai</p>
             `
 
             //copy to clipboard
@@ -325,7 +375,7 @@ export async function exportChat(page:number){
         }
         alertNormal(language.successExport)
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
     }
 }
 
@@ -345,7 +395,8 @@ export async function importChat(){
                 note: "",
                 name: "Imported Chat",
                 localLore: [],
-                fmIndex: -1
+                fmIndex: -1,
+                id: v4()
             }
 
             let isFirst = true
@@ -369,16 +420,74 @@ export async function importChat(){
                 return
             }
 
+            if(db.characters[selectedID].chatFolders
+                .filter(folder => folder.id === newChat.folderId).length === 0) {
+                newChat.folderId = null
+            }
+
             db.characters[selectedID].chats.unshift(newChat)
+            changeChatTo(0)
             setDatabase(db)
             alertNormal(language.successImport)
         }
         else if(dat.name.endsWith('json')){
             const json = JSON.parse(Buffer.from(dat.data).toString('utf-8'))
+            if((json.type === 'risuAllChats' || json.type === 'risuChat') && json.ver === 2){
+                const folders = json.folders || []
+                const chats = Array.isArray(json.data) ? json.data : [json.data]
+                const selectedID = get(selectedCharID)
+                let db = getDatabase()
+                let folderIdMap = {}
+                folders.forEach(folder => {
+                    if(db.characters[selectedID].chatFolders?.some(f => f.id === folder.id)){
+                        const newId = uuidv4()
+                        folderIdMap[folder.id] = newId
+                        folder.id = newId
+                    } else {
+                        folderIdMap[folder.id] = folder.id
+                    }
+                })
+                if(db.characters[selectedID].chatFolders === undefined){
+                    db.characters[selectedID].chatFolders = []
+                }
+                db.characters[selectedID].chatFolders.push(...folders)
+                chats.forEach(chat => {
+                    if(chat.folderId && folderIdMap[chat.folderId]){
+                        chat.folderId = folderIdMap[chat.folderId]
+                    }
+                    chat.id = v4()
+                })
+                db.characters[selectedID].chats.unshift(...chats)
+                setDatabase(db)
+                alertNormal(language.successImport)
+                return
+            }
+            if(json.type === 'risuAllChats' && json.ver === 1){
+                const chats = json.data
+                if(Array.isArray(chats) && chats.length > 0){
+                    db.characters[selectedID].chats.unshift(...(chats.map((v) => {
+                        if(!v.id){
+                            v.id = uuidv4()
+                        }
+                        if(!v.localLore){
+                            v.localLore = []
+                        }
+                        v.fmIndex ??= -1
+                        return v
+                    })))
+                    setDatabase(db)
+                    alertNormal(language.successImport)
+                    return
+                } else {
+                    alertError(language.errors.noData)
+                    return
+                }
+            }
             if(json.type === 'risuChat' && json.ver === 1){
                 const das:Chat = json.data
                 if(!(checkNullish(das.message) || checkNullish(das.note) || checkNullish(das.name) || checkNullish(das.localLore))){
                     das.fmIndex ??= -1
+                    das.id = v4()
                     db.characters[selectedID].chats.unshift(das)
                     setDatabase(db)
                     alertNormal(language.successImport)
@@ -408,7 +517,28 @@ export async function importChat(){
             }
         }
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
+    }
+}
+
+export async function exportAllChats() {
+    try {
+        const selectedID = get(selectedCharID)
+        const db = getDatabase()
+        const char = db.characters[selectedID]
+        const date = new Date().toISOString().replace(/[:.]/g, "-")
+        const allChats = char.chats
+        const allFolders = char.chatFolders
+        const stringl = Buffer.from(JSON.stringify({
+            type: 'risuAllChats',
+            ver: 2,
+            data: allChats,
+            folders: allFolders
+        }), 'utf-8')
+        await downloadFile(`${char.name}_all_chats_${date}`.replace(/[<>:"/\\|?*.,]/g, "") + '.json', stringl)
+        alertNormal(language.successExport)
+    } catch (error) {
+        alertError(error)
     }
 }
 
@@ -491,7 +621,12 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
         if(!cha.newGenData){
             cha = updateInlayScreen(cha)
         }
-        cha.ttsMode ||= 'none'
+        // Migrate legacy 'none' value to '' for UI dropdown compatibility
+        // Using '' because it's falsy, so `if (ttsMode)` correctly detects enabled TTS
+        if (cha.ttsMode === 'none') {
+            cha.ttsMode = ''
+        }
+        cha.ttsMode ??= ''
     }
     else{
         if((!cha.characterTalks) || cha.characterTalks.length !== cha.characters.length){
@@ -514,10 +649,16 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     if(typeof(indexOrCharacter) === 'number'){
         setCharacterByIndex(indexOrCharacter, cha)
     }
-    cha.chats = cha.chats.map((v) => {
-        v.fmIndex ??= cha.firstMsgIndex ?? -1
-        return v
-    })
+    for(let i = 0; i < cha.chats.length; i++){
+        const chat = cha.chats[i]
+        chat.fmIndex ??= cha.firstMsgIndex ?? -1
+        if(!chat.id){
+            chat.id = uuidv4()
+        }
+        if(!chat.localLore){
+            chat.localLore = []
+        }
+    }
     return cha
 }
 
@@ -552,6 +693,7 @@ export function createBlankChar():character{
             name: 'Chat 1',
             localLore: []
         }],
+        chatFolders: [],
         chatPage: 0,
         emotionImages: [],
         bias: [],
@@ -574,7 +716,21 @@ export function createBlankChar():character{
         scenario:"",
         firstMsgIndex: -1,
         replaceGlobalNote: "",
-        triggerscript: [],
+        triggerscript: [{
+            comment: "",
+            type: "manual",
+            conditions: [],
+            effect: [{
+                type: "v2Header",
+                code: "",
+                indent: 0
+            }]
+        }, {
+            comment: "New Event",
+            type: 'manual',
+            conditions: [],
+            effect: []
+        }],
         additionalText: ''
     }
 }
@@ -655,7 +811,7 @@ export async function makeGroupImage() {
             msg: ''
         })
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
     }
 }
 
@@ -666,56 +822,6 @@ function dataURLtoBuffer(string:string){
     const ext = matches[1];
     const data = matches[2];
     return Buffer.from(data, 'base64');
-}
-
-export async function addDefaultCharacters() {
-    const imgs = [fetch('/sample/rika.png'),fetch('/sample/yuzu.png')]
-
-    alertStore.set({
-        type: 'wait',
-        msg: `Loading Sample bots...`
-    })
-
-    for(const img of imgs){
-        const imgBuffer = await (await img).arrayBuffer()
-        const readed = PngChunk.read(Buffer.from(imgBuffer), ["risuai"])?.risuai
-        await sleep(10)
-        const va = decodeMsgpack(Buffer.from(readed,'base64')) as any
-        if(va.type !== 101){
-            alertError(language.errors.noData)
-            return
-        }
-        let char:character = va.data
-        let db = getDatabase()
-        if(char.emotionImages && char.emotionImages.length > 0){
-            for(let i=0;i<char.emotionImages.length;i++){
-                await sleep(10)
-                const imgp = await saveImage(char.emotionImages[i][1] as any)
-                char.emotionImages[i][1] = imgp
-            }
-        }
-        char.chats = [{
-            message: [],
-            note: '',
-            name: 'Chat 1',
-            localLore: []
-        }]
-
-        if(checkNullish(char.sdData)){
-            char.sdData = defaultSdDataFunc()
-        }
-
-        char.chatPage = 0
-        char.image = await saveImage(await reencodeImage(Buffer.from(imgBuffer)))
-        char.chaId = uuidv4()
-        db.characters.push(characterFormatUpdate(char))
-        setDatabase(db)
-    }
-
-    alertStore.set({
-        type: 'none',
-        msg: ''
-    })
 }
 
 export async function removeChar(index:number,name:string, type:'normal'|'permanent'|'permanentForce' = 'normal'){
@@ -739,6 +845,7 @@ export async function removeChar(index:number,name:string, type:'normal'|'perman
     }
     checkCharOrder()
     db.characters = chars
+    requiresFullEncoderReload.state = true
     setDatabase(db)
     selectedCharID.set(-1)
 }

@@ -1,29 +1,34 @@
 import { get } from "svelte/store"
-import { translatorPlugin } from "../plugins/plugins"
+import { parseChatML } from "../parser/chatML";
 import { getDatabase, type character, type customscript, type groupChat } from "../storage/database.svelte"
-import { globalFetch, isTauri } from "../globalApi.svelte"
+import { globalFetch } from "../globalApi.svelte"
+import { isTauri, isNodeServer } from "src/ts/platform"
 import { alertError } from "../alert"
-import { requestChatData } from "../process/request"
+import { requestChatData } from "../process/request/request"
 import { doingChat, type OpenAIChat } from "../process/index.svelte"
-import { applyMarkdownToNode, parseChatML, type simpleCharacterArgument } from "../parser.svelte"
+import { applyMarkdownToNode, type simpleCharacterArgument } from "../parser/parser.svelte"
 import { selectedCharID } from "../stores.svelte"
 import { getModuleRegexScripts } from "../process/modules"
 import { getNodetextToSentence, sleep } from "../util"
 import { processScriptFull } from "../process/scripts"
+import localforage from "localforage"
+import sendSound from '../../etc/send.mp3'
 
 let cache={
     origin: [''],
     trans: ['']
 }
 
+let bergamotTranslate: (text: string, from: string, to: string, html?: boolean) => Promise<string>|null = null
+
+export const LLMCacheStorage = localforage.createInstance({
+    name: "LLMTranslateCache"
+})
+
 let waitTrans = 0
 
 export async function translate(text:string, reverse:boolean) {
     let db = getDatabase()
-    const plug = await translatorPlugin(text, reverse ? db.translator: 'en', reverse ? 'en' : db.translator)
-    if(plug){
-        return plug.content
-    }
     if(!reverse){
         const ind = cache.origin.indexOf(text)
         if(ind !== -1){
@@ -40,7 +45,7 @@ export async function translate(text:string, reverse:boolean) {
     return runTranslator(text, reverse, db.translator,db.aiModel.startsWith('novellist') ? 'ja' : 'en')
 }
 
-export async function runTranslator(text:string, reverse:boolean, from:string,target:string) {
+export async function runTranslator(text:string, reverse:boolean, from:string,target:string, exarg?:{translatorNote?:string}) {
     const arg = {
 
         from: reverse ? from : target,
@@ -49,6 +54,7 @@ export async function runTranslator(text:string, reverse:boolean, from:string,ta
 
         host: 'translate.googleapis.com',
 
+        translatorNote: exarg?.translatorNote
     }
     const texts = text.split('\n')
     let chunks:[string,boolean][] = [['', true]]
@@ -103,11 +109,11 @@ export async function runTranslator(text:string, reverse:boolean, from:string,ta
 
 }
 
-async function translateMain(text:string, arg:{from:string, to:string, host:string}){
+async function translateMain(text:string, arg:{from:string, to:string, host:string, translatorNote?:string}){
     let db = getDatabase()
     if(db.translatorType === 'llm'){
-        const tr = db.translator || 'en'
-        return translateLLM(text, {to: tr})
+        const tr = arg.to || 'en'
+        return translateLLM(text, {to: tr, from: arg.from, translatorNote: arg.translatorNote})
     }
     if(db.translatorType === 'deepl'){
         const body = {
@@ -162,6 +168,39 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
 
         return f.data.data;
     }
+    if(db.translatorType == "bergamot") {
+        if(!bergamotTranslate){
+            const bergamotTranslator = await import('./bergamotTranslator')
+            bergamotTranslate = bergamotTranslator.bergamotTranslate
+        }
+
+        return bergamotTranslate(text, arg.from, arg.to, false);
+    }
+    if(db.useExperimentalGoogleTranslator){
+
+        const hqAvailable = isTauri || isNodeServer || userScriptFetch
+
+        if(hqAvailable){
+            try {
+                const ua = navigator.userAgent
+                const d = await globalFetch(`https://translate.google.com/m?tl=${arg.to}&sl=${arg.from}&q=${encodeURIComponent(text)}`, {
+                    headers: {
+                        "User-Agent": ua,
+                        "Accept": "*/*",
+                    },
+                    method: "GET",
+                })
+                const parser = new DOMParser()
+                const dom = parser.parseFromString(d.data, 'text/html')
+                const result = dom.querySelector('.result-container')?.textContent?.trim()
+                if(result){
+                    return result
+                }
+            } catch (error) {
+                
+            }
+        }
+    }
 
 
     const url = `https://${arg.host}/translate_a/single?client=gtx&dt=t&sl=${db.translatorInputLanguage}&tl=${arg.to}&q=` + encodeURIComponent(text)
@@ -192,12 +231,7 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
     return result
 }
 
-export async function translateVox(text:string) {
-    const plug = await translatorPlugin(text, 'en', 'ja')
-    if(plug){
-        return plug.content
-    }
-    
+export async function translateVox(text:string) {    
     return jaTrans(text)
 }
 
@@ -211,7 +245,7 @@ export function isExpTranslator(){
     return db.translatorType === 'llm' || db.translatorType === 'deepl' || db.translatorType === 'deeplX'
 }
 
-export async function translateHTML(html: string, reverse:boolean, charArg:simpleCharacterArgument|string = '', chatID:number): Promise<string> {
+export async function translateHTML(html: string, reverse:boolean, charArg:simpleCharacterArgument|string = '', chatID:number, regenerate = false): Promise<string> {
     let alwaysExistChar: character | groupChat | simpleCharacterArgument;
     if(charArg !== ''){
         if(typeof(charArg) === 'string'){
@@ -235,12 +269,32 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
     let DoingChat = get(doingChat)
     if(DoingChat){
         if(isExpTranslator()){
-            return html
+            if(!(db.translatorType === 'llm' && await getLLMCache(html) !== null)){
+                return html
+            }
         }
     }
     if(db.translatorType === 'llm'){
         const tr = db.translator || 'en'
-        return translateLLM(html, {to: tr})
+        const from = db.translatorInputLanguage
+        const r = await translateLLM(html, {to: tr, from: from, regenerate})
+        if(db.playMessageOnTranslateEnd){
+            const audio = new Audio(sendSound);
+            audio.play().catch(() => {});
+        }
+
+        return applyEdittransRegex(r, charArg, alwaysExistChar)
+    }
+    if(db.translatorType == "bergamot" && db.htmlTranslation) {
+        const from = db.aiModel.startsWith('novellist') ? 'ja' : 'en'
+        const to = db.translator || 'en'
+
+        if(!bergamotTranslate){
+            const bergamotTranslator = await import('./bergamotTranslator')
+            bergamotTranslate = bergamotTranslator.bergamotTranslate
+        }
+ 
+        return applyEdittransRegex(await bergamotTranslate(html, from, to, true), charArg, alwaysExistChar)
     }
     const dom = new DOMParser().parseFromString(html, 'text/html');
     console.log(html)
@@ -312,8 +366,15 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
                 return
             }
 
-            // node.textContent = await translate(node.textContent || '', reverse);
-            let translated = await translate(node.textContent || "", reverse);
+            const translateChunks = (node.textContent || '').split(/\n\n+/g);
+            let translatedChunksPromises: Promise<string>[] = [];
+            for (const chunk of translateChunks) {
+                const translatedPromise = translate(chunk, reverse);
+                translatedChunksPromises.push(translatedPromise);
+            }
+
+            const translatedChunks = await Promise.all(translatedChunksPromises);
+            let translated = translatedChunks.join("\n\n");
             if (!reprocessDisplayScript) {
                 node.textContent = translated;
                 return;
@@ -419,18 +480,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
     // Remove the outer <html|body|head> tags
     translatedHTML = translatedHTML.replace(/<\/?(html|body|head)[^>]*>/g, '');
 
-    if(charArg !== ''){
-        let scripts:customscript[] = []
-        scripts = (getModuleRegexScripts() ?? []).concat(alwaysExistChar?.customscript ?? [])
-        for(const script of scripts){
-            if(script.type === 'edittrans'){
-                const reg = new RegExp(script.in, script.ableFlag ? script.flag : 'g')
-                let outScript = script.out.replaceAll("$n", "\n")
-                translatedHTML = translatedHTML.replace(reg, outScript)
-            }
-        }
-
-    }
+    translatedHTML = applyEdittransRegex(translatedHTML, charArg, alwaysExistChar);
 
     // console.log(html)
     // console.log(translatedHTML)
@@ -442,10 +492,12 @@ function needSuperChunkedTranslate(){
     return getDatabase().translatorType === 'deeplX'
 }
 
-let llmCache = new Map<string, string>()
-async function translateLLM(text:string, arg:{to:string}){
-    if(llmCache.has(text)){
-        return llmCache.get(text)
+async function translateLLM(text:string, arg:{to:string, from:string, regenerate?:boolean,translatorNote?:string}):Promise<string>{
+    if(!arg.regenerate){
+        const cacheMatch = await LLMCacheStorage.getItem(text)
+        if(cacheMatch){
+            return cacheMatch as string
+        }
     }
     const styleDecodeRegex = /\<risu-style\>(.+?)\<\/risu-style\>/gms
     let styleDecodes:string[] = []
@@ -457,21 +509,26 @@ async function translateLLM(text:string, arg:{to:string}){
     const db = getDatabase()
     const charIndex = get(selectedCharID)
     const currentChar = db.characters[charIndex]
-    let translatorNote
-    if (currentChar.type === "character") {
+    let translatorNote = ""
+    console.log(arg.translatorNote)
+    if(arg.translatorNote){
+        translatorNote = arg.translatorNote
+    }
+    else if (currentChar?.type === "character") {
         translatorNote = currentChar.translatorNote ?? ""
     } else {
         translatorNote = ""
     }
+    console.log(translatorNote)
 
     let formated:OpenAIChat[] = []
     let prompt = db.translatorPrompt || `You are a translator. translate the following html or text into {{slot}}. do not output anything other than the translation.`
-    let parsedPrompt = parseChatML(prompt.replaceAll('{{slot}}', arg.to).replaceAll('{{solt::content}}', text).replaceAll('{{slot::tnote}}', translatorNote))
+    let parsedPrompt = parseChatML(prompt.replaceAll('{{slot::from}}', arg.from).replaceAll('{{slot}}', arg.to).replaceAll('{{solt::content}}', text).replaceAll('{{slot::content}}', text).replaceAll('{{slot::tnote}}', translatorNote))
     if(parsedPrompt){
         formated = parsedPrompt
     }
     else{
-        prompt = prompt.replaceAll('{{slot}}', arg.to).replaceAll('{{slot::tnote}}', translatorNote)
+        prompt = prompt.replaceAll('{{slot}}', arg.to).replaceAll('{{slot::tnote}}', translatorNote).replaceAll('{{slot::from}}', arg.from)
         formated = [
             {
                 'role': 'system',
@@ -489,15 +546,84 @@ async function translateLLM(text:string, arg:{to:string}){
         useStreaming: false,
         noMultiGen: true,
         maxTokens: db.translatorMaxResponse,
-    }, 'submodel')
+    }, 'translate')
 
-    if(rq.type === 'fail' || rq.type === 'streaming' || rq.type === 'multiline'){
-        alertError(`${rq.result}`)
+    if(rq.type === 'fail'){
+        alertError(rq.result)
+        return text
+    }
+    if(rq.type === 'streaming' || rq.type === 'multiline'){
+        alertError('Unexpected response type')
         return text
     }
     const result = rq.result.replace(/<style-data style-index="(\d+)" ?\/?>/g, (match, p1) => {
         return styleDecodes[parseInt(p1)] ?? ''
     }).replace(/<\/style-data>/g, '')
-    llmCache.set(text, result)
+    await LLMCacheStorage.setItem(text, result)
     return result
 }
+
+export async function getLLMCache(text:string):Promise<string | null>{
+    return await LLMCacheStorage.getItem(text)
+}
+
+export async function searchLLMCache(partialKey:string):Promise<{key: string, value: string}[]>{
+    const results:{key: string, value: string}[] = []
+    await LLMCacheStorage.iterate<string, void>((value, key) => {
+        if(key.includes(partialKey)){
+            results.push({key, value})
+        }
+    })
+    return results
+}
+
+export async function setLLMCache(key:string, value:string):Promise<void>{
+    await LLMCacheStorage.setItem(key, value)
+}
+
+export async function exportLLMCacheAsJSON():Promise<Record<string, string>>{
+    const result:Record<string, string> = {}
+    await LLMCacheStorage.iterate<string, void>((value, key) => {
+        result[key] = value
+    })
+    return result
+}
+
+export async function importLLMCacheFromJSON(data:Record<string, string>):Promise<{count: number, failed: number}>{
+    let count = 0
+    let failed = 0
+    for(const [key, value] of Object.entries(data)){
+        try{
+            await LLMCacheStorage.setItem(key, value)
+            count++
+        }catch{
+            failed++
+        }
+    }
+    return {count, failed}
+}
+
+export async function clearLLMCache():Promise<void>{
+    await LLMCacheStorage.clear()
+}
+
+
+function applyEdittransRegex(
+      text: string, 
+      charArg: simpleCharacterArgument | string, 
+      alwaysExistChar: character | groupChat | simpleCharacterArgument
+  ): string {
+      if (charArg === '') return text
+
+      let scripts: customscript[] = []
+      scripts = (getModuleRegexScripts() ?? []).concat(alwaysExistChar?.customscript ?? [])
+
+      for (const script of scripts) {
+          if (script.type === 'edittrans') {
+              const reg = new RegExp(script.in, script.ableFlag ? script.flag : 'g')
+              let outScript = script.out.replaceAll("$n", "\n")
+              text = text.replace(reg, outScript)
+          }
+      }
+      return text
+  }

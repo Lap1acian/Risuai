@@ -7,20 +7,19 @@ import { readFile } from "@tauri-apps/plugin-fs"
 import { basename } from "@tauri-apps/api/path"
 import { createBlankChar, getCharImage } from "./characters"
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { isTauri } from "./globalApi.svelte"
+import { isIOS, isTauri } from "src/ts/platform"
+import type { Attachment } from "svelte/attachments"
+import { mount, unmount, type Snippet } from "svelte"
+import PopupList from "src/lib/UI/PopupList.svelte"
 const appWindow = isTauri ? getCurrentWebviewWindow() : null
-
-export const isFirefox = navigator.userAgent.toLowerCase().indexOf('firefox') > -1
 
 export interface Messagec extends Message{
     index: number
 }
 
 export function messageForm(arg:Message[], loadPages:number){
-    let db = getDatabase()
-    let selectedChar = get(selectedCharID)
     function reformatContent(data:string){
-        return data.trim()
+        return data?.trim()
     }
 
     let a:Messagec[] = []
@@ -164,15 +163,12 @@ export function getUserIconProtrait(){
     }
 }
 
-export function checkIsIos(){
-    return /(iPad|iPhone|iPod)/g.test(navigator.userAgent)
-}
 export function selectFileByDom(allowedExtensions:string[], multiple:'multiple'|'single' = 'single') {
     return new Promise<null|File[]>((resolve) => {
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
         fileInput.multiple = multiple === 'multiple';
-        const acceptAll = (getDatabase().allowAllExtentionFiles || checkIsIos() || allowedExtensions[0] === '*')
+        const acceptAll = (getDatabase().allowAllExtentionFiles || isIOS() || allowedExtensions[0] === '*')
         if(!acceptAll){
             if (allowedExtensions && allowedExtensions.length) {
                 fileInput.accept = allowedExtensions.map(ext => `.${ext}`).join(',');
@@ -204,7 +200,7 @@ export function selectFileByDom(allowedExtensions:string[], multiple:'multiple'|
     });
 }
 
-function readFileAsUint8Array(file) {
+function readFileAsUint8Array(file: File) {
     return new Promise<Uint8Array>((resolve, reject) => {
       const reader = new FileReader();
   
@@ -214,8 +210,8 @@ function readFileAsUint8Array(file) {
         resolve(uint8Array);
       };
   
-      reader.onerror = (error) => {
-        reject(error);
+      reader.onerror = () => {
+        reject(new Error('Failed to read file', { cause: reader.error }));
       };
   
       reader.readAsArrayBuffer(file);
@@ -398,7 +394,7 @@ export async function encryptBuffer(data:Uint8Array, keys:string){
             iv: new Uint8Array(12),
         },
         key,
-        data
+        asBuffer(data)
     )
 
     return result
@@ -423,7 +419,7 @@ export async function decryptBuffer(data:Uint8Array, keys:string){
             iv: new Uint8Array(12),
         },
         key,
-        data
+        asBuffer(data)
     )
 
     return result
@@ -562,12 +558,12 @@ export function trimUntilPunctuation(s:string){
  * @returns {string} The modified URL with the last path appended.
  * 
  * @example
- * appendLastPath("https://github.com/kwaroran/RisuAI","/commits/main")
- * return 'https://github.com/kwaroran/RisuAI/commits/main'
+ * appendLastPath("https://github.com/kwaroran/Risuai","/commits/main")
+ * return 'https://github.com/kwaroran/Risuai/commits/main'
  * 
  * @example
- * appendLastPath("https://github.com/kwaroran/RisuAI/","/commits/main")
- * return 'https://github.com/kwaroran/RisuAI/commits/main
+ * appendLastPath("https://github.com/kwaroran/Risuai/","/commits/main")
+ * return 'https://github.com/kwaroran/Risuai/commits/main
  * 
  * @example
  * appendLastPath("http://127.0.0.1:7997","embeddings")
@@ -965,7 +961,7 @@ export const searchTagList = (query:string) => {
     }
     const realQuery = splited.at(-1).trim().toLowerCase()
 
-    let result = []
+    const result: string[] = []
 
     for(const tag of TagList){
         if(tag.value.startsWith(realQuery)){
@@ -1011,7 +1007,331 @@ export function parseKeyValue(template:string){
     }
 }
 
+export type sidebarToggleGroup = {
+    key?:string,
+    value?:string,
+    type:'group',
+    children:sidebarToggle[]
+}
+
+export type sidebarToggleGroupEnd = {
+    key?:string,
+    value?:string,
+    type:'groupEnd',
+}
+
+export type sidebarToggle =
+    | sidebarToggleGroup
+    | sidebarToggleGroupEnd
+    | {
+        key?:string,
+        value?:string,
+        type:'caption',
+    } 
+    | {
+        key?:string,
+        value?:string,
+        type:'divider',
+    } 
+    | {
+        key:string,
+        value:string,
+        type:'select',
+        options:string[]
+    }
+    | {
+        key:string,
+        value:string,
+        type:'text'|'textarea'|undefined,
+        options?:string[]
+    }
+
+export function parseToggleSyntax(template:string){
+    try {
+        if(!template){
+            return []
+        }
+    
+        const keyValue:sidebarToggle[] = []
+    
+        const splited = template.split('\n')
+
+        for(const line of splited){
+            const [key, value, type, option] = line.split('=')
+            if(type === 'group' || type === 'groupEnd' || type === 'divider'){
+                keyValue.push({
+                    key,
+                    value,
+                    type,
+                    children: []
+                })
+            } else if(type === 'caption' && value){
+                keyValue.push({
+                    key,
+                    value,
+                    type
+                })
+            } else if((key && value)){
+                keyValue.push({
+                    key,
+                    value,
+                    type: type === 'select' || type === 'text' || type === 'textarea' ? type : undefined,
+                    options: option?.split(',') ?? []
+                })
+            }
+        }
+
+        return keyValue   
+    } catch (error) {
+        console.error(error)
+        return []
+    }
+}
+
 export const sortableOptions = {
 	delay: 300, // time in milliseconds to define when the sorting should start
-	delayOnTouchOnly: true
+	delayOnTouchOnly: true,
+    filter: '.no-sort',
+    onMove: (event) => {
+        return event.related.className.indexOf('no-sort') === -1
+    }
 } as const
+
+
+export function pickHashRand(cid:number,word:string) {
+    let hashAddress = 5515
+    const rand = (word:string) => {
+        for (let counter = 0; counter<word.length; counter++){
+            hashAddress = ((hashAddress << 5) + hashAddress) + word.charCodeAt(counter)
+        }
+        return hashAddress
+    }
+    const randF = sfc32(rand(word), rand(word), rand(word), rand(word))
+    const v = cid % 1000
+    for (let i = 0; i < v; i++){
+        randF()
+    }
+    return randF()
+}
+
+export async function replaceAsync(string:string, regexp:RegExp, replacerFunction: (...args: string[]) => Promise<string>) {
+    const replacements = await Promise.all(
+        Array.from(string.matchAll(regexp),
+            match => replacerFunction(...(match as string[]))))
+    let i = 0;
+    return string.replace(regexp, () => replacements[i++])
+}
+
+export function simplifySchema(schema:any, args:{
+    upperType?:boolean,
+} = {}){
+    if(!schema || typeof schema !== 'object'){
+        console.error('Schema is not an object', schema)
+        return schema
+    }
+
+
+    if(Array.isArray(schema.type)){
+        if(schema.type.includes('null')){
+            schema.nullable = true
+        }
+        schema.type = (schema.type as string[]).filter(v => v !== 'null')[0]
+    }
+    
+    console.log('schema',schema)
+    const result:any = {
+    }
+
+    if(schema.type){
+        result.type = (schema.type as string)?.toLowerCase()
+    }
+    if(schema.type === 'object'){
+        result.properties = {}
+        for(const key in schema.properties){
+            result.properties[key] = simplifySchema(schema.properties[key], args)
+        }
+        if(schema.required && schema.required.length > 0){
+            result.required = schema.required
+        }
+    }
+    if(schema.type === 'array'){
+        result.items = simplifySchema(schema.items, args)
+    }
+
+    if(schema.type === 'string' && schema.enum && schema.enum.length > 0){
+        result.enum = schema.enum
+    }
+
+    if(schema.type === 'string' && schema.format){
+        result.format = schema.format
+    }
+
+    if(schema.nullable){
+        result.nullable = true
+    }
+
+    if(schema.maxLength !== undefined && schema.maxLength !== null){
+        result.maxLength = schema.maxLength
+    }
+
+    if(schema.minLength !== undefined && schema.minLength !== null){
+        result.minLength = schema.minLength
+    }
+
+    if(schema.minProperties !== undefined && schema.minProperties !== null){
+        result.minProperties = schema.minProperties
+    }
+
+    if(schema.maxProperties !== undefined && schema.maxProperties !== null){
+        result.maxProperties = schema.maxProperties
+    }
+
+    if(schema.description){
+        result.description = schema.description
+    }
+
+    if(schema.anyOf && schema.anyOf.length > 0){
+        console.log('anyOf', schema.anyOf)
+        result.anyOf = schema.anyOf.map((v:any) => simplifySchema(v, args))
+    }
+
+    return result
+
+}
+
+export const prebuiltAssetCommand = `
+<Image Tag Instruction>Insert HTML image tags between paragraphs based on context.
+Set src as keywords from the list below that matches current character, outfit, situation sentiment and etc.
+print as many different images as possible. Use only available keywords.
+if there are no matching keywords, try to put clostest matching image src.
+try to put at least 1 image per output.
+<keywords>{{join::{{chardisplayasset}}::,}}</keywords>
+Example: <img src="{{ele::{{chardisplayasset}}::0}}">
+<Image Tag Instruction>
+`
+
+export const jsonOutputTrimmer = (data:string) => {
+    
+    data = data.replace(/<Thoughts>(.+?)<\/Thoughts>/gms, '').trim()
+    if(data.startsWith('```json') && data.endsWith('```')){
+        data = data.slice(7, -3).trim()
+    }
+    return data.trim()
+}
+
+export function asBuffer(arr: Uint8Array<ArrayBufferLike>): Uint8Array<ArrayBuffer>;
+export function asBuffer(arr: ArrayBufferLike): ArrayBuffer;
+
+export function asBuffer(arr: Uint8Array<ArrayBufferLike> | ArrayBufferLike): Uint8Array<ArrayBuffer> | ArrayBuffer {
+    if (arr instanceof Uint8Array) {
+        return arr as unknown as Uint8Array<ArrayBuffer>;
+    }
+    else {
+        return arr as unknown as ArrayBuffer
+    }
+}
+
+/**
+ * Semaphore: Concurrency control mechanism
+ *
+ * Limits the number of operations that can run simultaneously.
+ * When max concurrent operations are running, new operations wait in queue.
+ *
+ * Example: If max=3, only 3 asset saves can run at once.
+ * The 4th save waits until one of the first 3 completes.
+ */
+export class Semaphore {
+    private available: number
+    private readonly max: number
+    private waiting: Array<() => void> = []
+
+    constructor(max: number) {
+        this.available = max
+        this.max = max
+    }
+
+    async acquire(): Promise<void> {
+        if (this.available > 0) {
+            this.available -= 1
+            return
+        }
+        await new Promise<void>(resolve => this.waiting.push(resolve))
+    }
+
+    release(): void {
+        const next = this.waiting.shift()
+        if (next) {
+            next()
+            return
+        }
+        if (this.available < this.max) {
+            this.available += 1
+        }
+    }
+}
+
+export function openKeypairStoreDB(name:string):Promise<IDBDatabase> {
+    return new Promise((resolve, reject) => {
+        const request = indexedDB.open("DPoPDB", 1);
+
+        request.onupgradeneeded = (event) => {
+            const db = (event.target as IDBOpenDBRequest).result;
+            if (!db.objectStoreNames.contains(name || "DPoPStore")) {
+                db.createObjectStore(name || "DPoPStore");
+            }
+        };
+
+        request.onsuccess = (event) => resolve((event.target as IDBOpenDBRequest).result);
+        request.onerror = (event) => reject((event.target as IDBOpenDBRequest).error);
+    });
+}
+
+export async function saveKeypairStore(name:string, keyPair: CryptoKeyPair) {
+    const db = await openKeypairStoreDB(name);
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(name || "DPoPStore", 'readwrite');
+        const store = tx.objectStore(name || "DPoPStore");
+
+        const data = {
+            privateKey: keyPair.privateKey,
+            publicKey: keyPair.publicKey,
+        };
+
+        const request = store.put(data, 'dpop');
+
+        request.onsuccess = () => resolve(true);
+        request.onerror = (event) => reject((event.target as IDBRequest).error);
+    });
+}
+
+export async function getKeypairStore(name:string):Promise<CryptoKeyPair | null> {
+    const db = await openKeypairStoreDB(name);
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(name || "DPoPStore", 'readonly');
+        const store = tx.objectStore(name || "DPoPStore");
+        const request = store.get('dpop');
+
+        request.onsuccess = (event) => {
+            const result = (event.target as IDBRequest).result;
+            if (result) {
+                resolve({
+                    privateKey: result.privateKey,
+                    publicKey: result.publicKey,
+                } as CryptoKeyPair);
+            } else {
+                resolve(null);
+            }
+        };
+
+        request.onerror = (event) => reject((event.target as IDBRequest).error);
+    })
+}
+
+export function base64url(source: Uint8Array | ArrayBuffer): string {
+    const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
+    let encodedSource = btoa(String.fromCharCode.apply(null, [...bytes]))
+        .replace(/=+$/, "")
+        .replace(/\+/g, "-")
+        .replace(/\//g, "_");
+    return encodedSource;
+}

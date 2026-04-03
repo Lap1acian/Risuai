@@ -1,24 +1,33 @@
-import { get, writable, type Writable } from "svelte/store"
-import { alertCardExport, alertConfirm, alertError, alertInput, alertMd, alertNormal, alertSelect, alertStore, alertTOS, alertWait } from "./alert"
-import { defaultSdDataFunc, type character, setDatabase, type customscript, type loreSettings, type loreBook, type triggerscript, importPreset, type groupChat, setCurrentCharacter, getCurrentCharacter, getDatabase, setDatabaseLite } from "./storage/database.svelte"
-import { checkNullish, decryptBuffer, encryptBuffer, isKnownUri, selectFileByDom, selectMultipleFile, sleep } from "./util"
+import { writable, type Writable } from "svelte/store"
+import { alertCardExport, alertConfirm, alertError, alertInput, alertMd, alertNormal, alertStore, alertTOS, alertWait } from "./alert"
+import { defaultSdDataFunc, type character, setDatabase, type customscript, type loreSettings, type loreBook, type triggerscript, importPreset, type groupChat, setCurrentCharacter, getCurrentCharacter, getDatabase, setDatabaseLite, appVer } from "./storage/database.svelte"
+import { checkNullish, decryptBuffer, isKnownUri, selectFileByDom, sleep } from "./util"
 import { language } from "src/lang"
 import { v4 as uuidv4, v4 } from 'uuid';
 import { characterFormatUpdate } from "./characters"
-import { AppendableBuffer, BlankWriter, checkCharOrder, downloadFile, isNodeServer, isTauri, loadAsset, LocalWriter, openURL, readImage, saveAsset, VirtualWriter } from "./globalApi.svelte"
+import { AppendableBuffer, BlankWriter, checkCharOrder, downloadFile, forageStorage, loadAsset, LocalWriter, openURL, readImage, saveAsset, VirtualWriter } from "./globalApi.svelte"
+import { isTauri, isNodeServer } from "src/ts/platform"
+import { compressImage, getImageType } from "./media"
 import { SettingsMenuIndex, ShowRealmFrameStore, selectedCharID, settingsOpen } from "./stores.svelte"
-import { convertImage, hasher } from "./parser.svelte"
-import { CCardLib, type CharacterCardV3, type LorebookEntry } from '@risuai/ccardlib'
-import { reencodeImage } from "./process/files/image"
+import { hasher } from "./parser/parser.svelte"
+import { type CharacterCardV3, type LorebookEntry } from '@risuai/ccardlib'
+import { reencodeImage } from "./process/files/inlays"
 import { PngChunk } from "./pngChunk"
 import type { OnnxModelFiles } from "./process/transformers"
-import { CharXReader, CharXWriter } from "./process/processzip"
-import { Capacitor } from "@capacitor/core"
+import { CharXImporter, CharXSkippableChecker, CharXWriter } from "./process/processzip"
 import { exportModule, readModule, type RisuModule } from "./process/modules"
 import { readFile } from "@tauri-apps/plugin-fs"
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
+import { AccountStorage } from "./storage/accountStorage"
 
-export const hubURL = "https://sv.risuai.xyz"
+
+const EXTERNAL_HUB_URL = 'https://sv.risuai.xyz';
+const NIGHTLY_HUB_URL = 'https://nightly.sv.risuai.xyz'
+export const hubURL = isNodeServer
+    ? '/hub-proxy'
+    : (window.location.hostname === 'nightly.risuai.xyz' || localStorage.getItem('hub') === 'nightly')
+    ? NIGHTLY_HUB_URL 
+    : EXTERNAL_HUB_URL;
 
 export async function importCharacter() {
     try {
@@ -28,7 +37,6 @@ export async function importCharacter() {
         }
 
         for(const f of files){
-            console.log(f)
             await importCharacterProcess({
                 name: f.name,
                 data: f
@@ -36,7 +44,7 @@ export async function importCharacter() {
             checkCharOrder()
         }
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
         return null
     }
 }
@@ -44,6 +52,7 @@ export async function importCharacter() {
 export async function importCharacterProcess(f:{
     name: string;
     data: Uint8Array|File|ReadableStream<Uint8Array>
+    lightningRealmImport?:boolean
 }) {
     if(f.name.endsWith('json')){
         if(f.data instanceof ReadableStream){
@@ -67,38 +76,89 @@ export async function importCharacterProcess(f:{
             return
         }
     }
-
     let db = getDatabase()
     db.statics.imports += 1
 
-    if(f.name.endsWith('charx')){
+    if(f.name.endsWith('charx') || f.name.endsWith('jpg') || f.name.endsWith('jpeg')){
         console.log('reading charx')
         alertStore.set({
             type: 'wait',
             msg: 'Loading... (Reading)'
         })
-        const reader = new CharXReader()
-        await reader.read(f.data, {
-            alertInfo: true
-        })
-        const cardData = reader.cardData
+
+        let charXMode:'normal'|'skippable'|'signal' = 'normal'
+        let signal = ''
+        if(forageStorage.realStorage instanceof AccountStorage){
+
+            if(f.data instanceof ReadableStream){
+                const tee = f.data.tee()
+                const reader =tee[0].getReader()
+                f.data = tee[1]
+                const chunks:Uint8Array[] = []
+                let done = false
+                let readedBytes = 0
+                while(!done){
+                    const r = await reader.read()
+                    readedBytes += r.value ? r.value.length : 0
+                    if(r.done){
+                        done = true
+                    }
+                    else{
+                        chunks.push(r.value)
+                    }
+                    alertWait(`Loading... (Reading) ${readedBytes} Bytes`)
+                }
+                let offset = 0
+                const uint8 = new Uint8Array(readedBytes)
+                for(const chunk of chunks){
+                    uint8.set(chunk, offset)
+                    offset += chunk.length
+                }
+                const v = await CharXSkippableChecker(uint8)
+                signal = v.hash
+                charXMode = v.success ? 'skippable' : 'signal'
+            }
+            else{
+                const rsp = new Response(f.data as any)
+                f.data = new Uint8Array(await rsp.arrayBuffer())
+                const v = await CharXSkippableChecker(f.data)
+                signal = v.hash
+                charXMode = v.success ? 'skippable' : 'signal'
+            }
+        }
+        
+        const importer = new CharXImporter()
+        importer.alertInfo = true
+        if(charXMode === 'skippable'){
+            importer.skipSaving = true
+        }
+        if(charXMode === 'signal'){
+            importer.hashSignal = signal
+        }
+        await importer.parse(f.data)
+        const cardData = importer.cardData
         if(!cardData){
             alertError(language.errors.noData)
             return
         }
         const card:CharacterCardV3 = JSON.parse(cardData)
-        if(CCardLib.character.check(card) !== 'v3'){
+        if(card.spec !== 'chara_card_v3'){
             alertError(language.errors.noData)
             return
         }
-        if(reader.moduleData){
-            const md = await readModule(Buffer.from(reader.moduleData))
+        let lorebook:loreBook[] = null
+        if(importer.moduleData){
+            const md = await readModule(Buffer.from(importer.moduleData))
             card.data.extensions ??= {}
             card.data.extensions.risuai ??= {}
             card.data.extensions.risuai.triggerscript = md.trigger ?? []
             card.data.extensions.risuai.customScripts = md.regex ?? []
+            if(md.lorebook){
+                lorebook = md.lorebook
+            }
         }
-        await importCharacterCardSpec(card, undefined, 'normal', reader.assets)
+        await importer.done()
+        await importCharacterCardSpec(card, undefined, 'normal', importer.assets, lorebook)
         let db = getDatabase()
         return db.characters.length - 1
     }
@@ -119,12 +179,44 @@ export async function importCharacterProcess(f:{
     let readedChara = ''
     let readedCCv3 = ''
     let img:Uint8Array
+    let pngChunks = 0
+    let readedPngChunks = 0
+
+    {
+
+        let readData:File | Uint8Array | ReadableStream<Uint8Array>
+        if(f.data instanceof ReadableStream){
+            const tee = f.data.tee()
+            f.data = tee[0]
+            readData = tee[1]
+        }
+        else{
+            readData = f.data
+        }
+
+        const prereader = PngChunk.readGenerator(readData, {
+
+        })
+
+        for await(const chunk of prereader){
+            if(chunk instanceof AppendableBuffer){
+                break
+            }
+            if(chunk.key.startsWith('chara-ext-asset_')){
+                pngChunks++
+            }
+        }
+    }
+
+
     const readGenerator = PngChunk.readGenerator(f.data, {
         returnTrimed: true
     })
     const assets:{[key:string]:string} = {}
+    let queueFetch:Promise<Response>[] = []
+    let queueFetchKey:string[] = []
+    let queueFetchData:Buffer[] = []
     for await (const chunk of readGenerator){
-        console.log(chunk)
         if(!chunk){
             continue
         }
@@ -147,12 +239,67 @@ export async function importCharacterProcess(f:{
         }
         if(chunk.key.startsWith('chara-ext-asset_')){
             const assetIndex = chunk.key.replace('chara-ext-asset_:', '').replace('chara-ext-asset_', '')
-            alertWait('Loading... (Reading Asset ' + assetIndex + ')' )
             const assetData = Buffer.from(chunk.value, 'base64')
+            if(pngChunks === 0){
+                alertWait('Loading... (Loaded ' + readedPngChunks + ' Assets)')
+            }
+            else{
+                alertStore.set({
+                    type: 'progress',
+                    msg: 'Loading... (Loading Assets)',
+                    submsg: (readedPngChunks / pngChunks * 100).toFixed(2)
+                })
+            }
+
+            readedPngChunks++
+
+            if(db.account?.useSync && f.lightningRealmImport){
+                const id = await hasher(assetData)
+                const xid = 'assets/' + id + '.png'
+                queueFetchKey.push(assetIndex)
+                queueFetchData.push(assetData)
+                queueFetch.push(fetch('https://sv.risuai.xyz/rs/' + xid))
+                assets[assetIndex] =  'xid:' + xid
+                if(queueFetch.length > 10){
+                    const res = await Promise.all(queueFetch)
+                    for(let i=0;i<res.length;i++){
+                        if(res[i].status !== 200){
+                            const assetId = await saveAsset(queueFetchData[i])
+                            assets[queueFetchKey[i]] = assetId
+                        }
+                        else{
+                            assets[queueFetchKey[i]] = assets[queueFetchKey[i]].replace('xid:', '')
+                        }
+                    }
+                    queueFetch = []
+                    queueFetchKey = []
+                    queueFetchData = []
+                }
+                continue
+            }
+
+
             const assetId = await saveAsset(assetData)
             assets[assetIndex] = assetId
         }
     }
+
+    if(queueFetch.length > 0){
+        const res = await Promise.all(queueFetch)
+        for(let i=0;i<res.length;i++){
+            if(res[i].status !== 200){
+                const assetId = await saveAsset(queueFetchData[i])
+                assets[queueFetchKey[i]] = assetId
+            }
+            else{
+                assets[queueFetchKey[i]] = assets[queueFetchKey[i]].replace('xid:', '')
+            }
+        }
+        queueFetch = []
+        queueFetchKey = []
+        queueFetchData = []
+    }
+
     if(!readedChara && !readedCCv3){
         alertError(language.errors.noData)
         return
@@ -163,7 +310,6 @@ export async function importCharacterProcess(f:{
     }
 
     if(!img){
-        console.error("No Image Found")
         alertError(language.errors.noData)
         return
     }
@@ -229,8 +375,7 @@ export async function importCharacterProcess(f:{
 
     if(parsed.spec !== 'chara_card_v2' && parsed.spec !== 'chara_card_v3'){
         const charaData:OldTavernChar = JSON.parse(Buffer.from(readedChara, 'base64').toString('utf-8'))
-        console.log(charaData)
-        const imgp = await saveAsset(await reencodeImage(img))
+        const imgp = await saveAsset(img)
         db.characters.push(convertOffSpecCards(charaData, imgp))
         setDatabaseLite(db)
         alertNormal(language.importedCharacter)
@@ -391,7 +536,7 @@ export async function characterURLImport() {
                 await importFile(f.name, data);
             }
         }
-        //@ts-ignore
+        //@ts-expect-error launchQueue is File Handling API for PWA, not yet in TypeScript's Window interface
         window.launchQueue.setConsumer((launchParams) => {
             if (launchParams.files && launchParams.files.length) {
                 const files = launchParams.files as FileSystemFileHandle[]
@@ -401,7 +546,7 @@ export async function characterURLImport() {
     }
 
     if("tauriOpenedFiles" in window){
-        //@ts-ignore
+        //@ts-expect-error tauriOpenedFiles is custom Tauri property, not defined in Window interface
         const files:string[] = window.tauriOpenedFiles
         if(files){
             for(const file of files){
@@ -427,7 +572,7 @@ export async function characterURLImport() {
     }
 
     async function importFile(name:string, data:Uint8Array) {
-        if(name.endsWith('.charx') || name.endsWith('.png')){
+        if(name.endsWith('.charx') || name.endsWith('.jpg') || name.endsWith('.jpeg') || name.endsWith('.png')){
             await importCharacterProcess({
                 name: name,
                 data: data
@@ -488,42 +633,21 @@ export async function characterURLImport() {
 
 function convertOffSpecCards(charaData:OldTavernChar|CharacterCardV2Risu, imgp:string|undefined = undefined):character{
     const data = charaData.spec_version === '2.0' ? charaData.data : charaData
-    console.log("Off spec detected, converting")
     const charbook = charaData.spec_version === '2.0' ? charaData.data.character_book : null
     let lorebook:loreBook[] = []
     let loresettings:undefined|loreSettings = undefined
     let loreExt:undefined|any = undefined
     if(charbook){
-        if((!checkNullish(charbook.recursive_scanning)) &&
-            (!checkNullish(charbook.scan_depth)) &&
-            (!checkNullish(charbook.token_budget))){
-            loresettings = {
-                tokenBudget:charbook.token_budget,
-                scanDepth:charbook.scan_depth,
-                recursiveScanning: charbook.recursive_scanning,
-                fullWordMatching: charbook?.extensions?.risu_fullWordMatching ?? false,
-            }
-        }
+        const a = convertCharbook({
+            lorebook,
+            charbook,
+            loresettings,
+            loreExt
+        })
 
-        loreExt = charbook.extensions
-
-        for(const book of charbook.entries){
-            lorebook.push({
-                key: book.keys.join(', '),
-                secondkey: book.secondary_keys?.join(', ') ?? '',
-                insertorder: book.insertion_order,
-                comment: book.name ?? book.comment ?? "",
-                content: book.content,
-                mode: "normal",
-                alwaysActive: book.constant ?? false,
-                selective: book.selective ?? false,
-                extentions: {...book.extensions, risu_case_sensitive: book.case_sensitive},
-                activationPercent: book.extensions?.risu_activationPercent,
-                loreCache: book.extensions?.risu_loreCache ?? null,
-                //@ts-ignore
-                useRegex: book.use_regex ?? false
-            })
-        }
+        lorebook = a.lorebook
+        loresettings = a.loresettings
+        loreExt = a.loreExt
     }
 
     return {
@@ -563,6 +687,7 @@ function convertOffSpecCards(charaData:OldTavernChar|CharacterCardV2Risu, imgp:s
         additionalText: '',
         loreExt: loreExt,
         loreSettings: loresettings,
+        chatFolders: []
         
     }
 }
@@ -576,13 +701,14 @@ export async function exportChar(charaID:number):Promise<string> {
     }
 
     if(!char.image){
-        alertError('Image Required')
-        return ''
+        const res = await fetch('/none.webp')
+        const data = new Uint8Array(await res.arrayBuffer())
+        char.image = await saveAsset(data)
     }
 
     const option = await alertCardExport()
     if(option.type === ''){
-        exportCharacterCard(char, option.type2 === 'json' ? 'json' : (option.type2 === 'charx' ? 'charx' : 'png'), {spec: 'v3'})
+        exportCharacterCard(char, option.type2 === 'json' ? 'json' : (option.type2 === 'charx' ? 'charx' : option.type2 === 'charxJpeg' ? 'charxJpeg' : 'png'), {spec: 'v3'})
     }
     else if(option.type === 'ccv2'){
         exportCharacterCard(char,'png', {spec: 'v2'})
@@ -597,14 +723,15 @@ export async function exportChar(charaID:number):Promise<string> {
 }
 
 
-async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3, img?:Uint8Array, mode:'hub'|'normal' = 'normal', assetDict:{[key:string]:string} = {}):Promise<boolean>{
+async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3, img?:Uint8Array, mode:'hub'|'normal' = 'normal', assetDict:{[key:string]:string} = {}, overrideLorebook: loreBook[] = null):Promise<boolean>{
     if(!card ||(card.spec !== 'chara_card_v2' && card.spec !== 'chara_card_v3' )){
         return false
     }
 
+    console.log(`Importing ${card.spec}, mode is ${mode}`)
+
     const data = card.data
-    console.log(card)
-    let im = img ? await saveAsset(await reencodeImage(img)) : undefined
+    let im = img ? await saveAsset(img) : undefined
     let db = getDatabase()
 
     const risuext = safeStructuredClone(data.extensions.risuai)
@@ -627,8 +754,9 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
         if(risuext.emotions){
             for(let i=0;i<risuext.emotions.length;i++){
                 alertStore.set({
-                    type: 'wait',
-                    msg: `Loading... (Getting Emotions ${i} / ${risuext.emotions.length})`
+                    type: 'progress',
+                    msg: `Loading... (Loading Emotions)`,
+                    submsg: (i / risuext.emotions.length * 100).toFixed(2)
                 })
                 await sleep(10)
                 if(risuext.emotions[i][1].startsWith('__asset:')){
@@ -647,10 +775,14 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
         if(risuext.additionalAssets){
             for(let i=0;i<risuext.additionalAssets.length;i++){
                 alertStore.set({
-                    type: 'wait',
-                    msg: `Loading... (Getting Assets ${i} / ${risuext.additionalAssets.length})`
+                    type: 'progress',
+                    msg: `Loading... (Loading Assets)`,
+                    submsg: (i / risuext.additionalAssets.length * 100).toFixed(2)
                 })
-                await sleep(10)
+
+                if(i % 100 === 0){
+                    await sleep(10)
+                }
                 let fileName = ''
                 if(risuext.additionalAssets[i].length >= 3)
                     fileName = risuext.additionalAssets[i][2]
@@ -671,8 +803,9 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
             const keys = Object.keys(risuext.vits)
             for(let i=0;i<keys.length;i++){
                 alertStore.set({
-                    type: 'wait',
-                    msg: `Loading... (Getting VITS ${i} / ${keys.length})`
+                    type: 'progress',
+                    msg: `Loading... (Loading VITS)`,
+                    submsg: (i / keys.length * 100).toFixed(2)
                 })
                 await sleep(10)
                 const key = keys[i]
@@ -713,10 +846,13 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
         if(data.assets){
             for(let i=0;i<data.assets.length;i++){
                 alertStore.set({
-                    type: 'wait',
-                    msg: `Loading... (Getting Assets ${i} / ${data.assets.length})`
+                    type: 'progress',
+                    msg: `Loading... (Assets)`,
+                    submsg: (i / data.assets.length * 100).toFixed(2)
                 })
-                await sleep(10)
+                if(i % 100 === 0){
+                    await sleep(10)
+                }
                 let fileName = ''
                 let imgp = ''
                 if(data.assets[i].name){
@@ -769,7 +905,6 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
                         name: fileName,
                         ext: data.assets[i].ext ?? 'unknown'
                     })
-                    console.log(ccAssets)
                 }
             }
         }
@@ -790,103 +925,22 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
         }
     }
     const charbook = data.character_book
-    let lorebook:loreBook[] = []
+    let lorebook:loreBook[] = overrideLorebook ?? []
     let loresettings:undefined|loreSettings = undefined
     let loreExt:undefined|any = undefined
     if(charbook){
-        if((!checkNullish(charbook.recursive_scanning)) &&
-            (!checkNullish(charbook.scan_depth)) &&
-            (!checkNullish(charbook.token_budget))){
-            loresettings = {
-                tokenBudget:charbook.token_budget,
-                scanDepth:charbook.scan_depth,
-                recursiveScanning: charbook.recursive_scanning,
-                fullWordMatching: charbook?.extensions?.risu_fullWordMatching ?? false,
-            }
+        const a = convertCharbook({
+            lorebook: overrideLorebook ? [] : lorebook,
+            charbook,
+            loresettings,
+            loreExt
+        })
+
+        if(!overrideLorebook){
+            lorebook = a.lorebook
         }
-
-        loreExt = charbook.extensions
-
-        for(const book of charbook.entries){
-            let content = book.content
-
-            if(book.use_regex && !book.keys?.[0]?.startsWith('/')){
-                book.use_regex = false
-            }
-
-            //extention migration
-            const extensions = book.extensions ?? {}
-
-            if(extensions.useProbability && extensions.probability !== undefined && extensions.probability !== 100){
-                content = `@@probability ${extensions.probability}\n` + content
-                delete extensions.useProbability
-                delete extensions.probability
-            }
-            if(extensions.position === 4 && typeof extensions.depth === 'number' && typeof(extensions.role) === 'number'){
-                content = `@@depth ${extensions.depth}\n@@role ${['system','user','assistant'][extensions.role]}\n` + content
-                delete extensions.position
-                delete extensions.depth
-                delete extensions.role
-            }
-            if(typeof(extensions.selectiveLogic) === 'number' && book.secondary_keys && book.secondary_keys.length > 0){
-                switch(extensions.selectiveLogic){
-                    case 0:{
-                        if(!book.secondary_keys || book.secondary_keys.length === 0){
-                            book.selective = false
-                        }
-                        break
-                    }
-                    case 1:{
-                        book.selective = false
-                        content = `@@exclude_keys_all ${book.secondary_keys.join(',')}\n` + content
-                        break
-                    }
-                    case 2:{
-                        book.selective = false
-                        for(const secKey of book.secondary_keys){
-                            content = `@@exclude_keys ${secKey}\n` + content
-                        }
-                        break
-                    }
-                    case 3:{
-                        book.selective = false
-                        for(const secKey of book.secondary_keys){
-                            content = `@@additional_keys ${secKey}\n` + content
-                        }
-                        break
-                    }
-                }
-            }
-            if(typeof extensions.delay === 'number' && extensions.delay > 0){
-                content = `@@activate_only_after ${extensions.delay}\n` + content
-                delete extensions.delay
-            }
-            if(extensions.match_whole_words === true){
-                content = `@@match_full_word\n` + content
-                delete extensions.match_whole_words
-            }
-            if(extensions.match_whole_words === false){
-                content = `@@match_partial_word\n` + content
-                delete extensions.match_whole_words
-            }
-
-            lorebook.push({
-                key: book.keys.join(', '),
-                secondkey: book.secondary_keys?.join(', ') ?? '',
-                insertorder: book.insertion_order,
-                comment: book.name ?? book.comment ?? "",
-                content: content,
-                mode: "normal",
-                alwaysActive: book.constant ?? false,
-                selective: book.selective ?? false,
-                extentions: {...extensions, risu_case_sensitive: book.case_sensitive},
-                activationPercent: book.extensions?.risu_activationPercent,
-                loreCache: book.extensions?.risu_loreCache ?? null,
-                //@ts-ignore
-                useRegex: book.use_regex ?? false
-            })
-        }
-
+        loresettings = a.loresettings
+        loreExt = a.loreExt
     }
 
     let ext = safeStructuredClone(data?.extensions ?? {})
@@ -960,6 +1014,10 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
         ccAssets: ccAssets,
         lowLevelAccess: risuext?.lowLevelAccess ?? false,
         defaultVariables: data?.extensions?.risuai?.defaultVariables ?? '',
+        chatFolders: [],
+        prebuiltAssetCommand: data?.extensions?.risuai?.prebuiltAssetCommand ?? '',
+        prebuiltAssetExclude: data?.extensions?.risuai?.prebuiltAssetExclude ?? [],
+        prebuiltAssetStyle: data?.extensions?.risuai?.prebuiltAssetStyle ?? '',
     }
 
     if(card.spec === 'chara_card_v3'){
@@ -980,9 +1038,116 @@ async function importCharacterCardSpec(card:CharacterCardV2Risu|CharacterCardV3,
 
 }
 
+function convertCharbook(arg:{
+    lorebook:loreBook[]
+    charbook:CharacterBook
+    loresettings:loreSettings
+    loreExt:any
+}){
+    let {lorebook, loresettings, loreExt, charbook} = arg
+    if((!checkNullish(charbook.recursive_scanning)) &&
+        (!checkNullish(charbook.scan_depth)) &&
+        (!checkNullish(charbook.token_budget))){
+        loresettings = {
+            tokenBudget:charbook.token_budget,
+            scanDepth:charbook.scan_depth,
+            recursiveScanning: charbook.recursive_scanning,
+            fullWordMatching: charbook?.extensions?.risu_fullWordMatching ?? false,
+        }
+    }
+
+    loreExt = charbook.extensions
+
+    for(const book of charbook.entries){
+        let content = book.content
+
+        if(book.use_regex && !book.keys?.[0]?.startsWith('/')){
+            book.use_regex = false
+        }
+
+        //extention migration
+        const extensions = book.extensions ?? {}
+
+        if(extensions.useProbability && extensions.probability !== undefined && extensions.probability !== 100){
+            content = `@@probability ${extensions.probability}\n` + content
+            delete extensions.useProbability
+            delete extensions.probability
+        }
+        if(extensions.position === 4 && typeof extensions.depth === 'number' && typeof(extensions.role) === 'number'){
+            content = `@@depth ${extensions.depth}\n@@role ${['system','user','assistant'][extensions.role]}\n` + content
+            delete extensions.position
+            delete extensions.depth
+            delete extensions.role
+        }
+        if(typeof(extensions.selectiveLogic) === 'number' && book.secondary_keys && book.secondary_keys.length > 0){
+            switch(extensions.selectiveLogic){
+                case 0:{
+                    if(!book.secondary_keys || book.secondary_keys.length === 0){
+                        book.selective = false
+                    }
+                    break
+                }
+                case 1:{
+                    book.selective = false
+                    content = `@@exclude_keys_all ${book.secondary_keys.join(',')}\n` + content
+                    break
+                }
+                case 2:{
+                    book.selective = false
+                    for(const secKey of book.secondary_keys){
+                        content = `@@exclude_keys ${secKey}\n` + content
+                    }
+                    break
+                }
+                case 3:{
+                    book.selective = false
+                    for(const secKey of book.secondary_keys){
+                        content = `@@additional_keys ${secKey}\n` + content
+                    }
+                    break
+                }
+            }
+        }
+        if(typeof extensions.delay === 'number' && extensions.delay > 0){
+            content = `@@activate_only_after ${extensions.delay}\n` + content
+            delete extensions.delay
+        }
+        if(extensions.match_whole_words === true){
+            content = `@@match_full_word\n` + content
+            delete extensions.match_whole_words
+        }
+        if(extensions.match_whole_words === false){
+            content = `@@match_partial_word\n` + content
+            delete extensions.match_whole_words
+        }
+
+        lorebook.push({
+            key: book.keys.join(', '),
+            secondkey: book.secondary_keys?.join(', ') ?? '',
+            insertorder: book.insertion_order,
+            comment: book.name ?? book.comment ?? "",
+            content: content,
+            mode: (book.mode as any) ?? "normal",
+            alwaysActive: book.constant ?? false,
+            selective: book.selective ?? false,
+            extentions: {...extensions, risu_case_sensitive: book.case_sensitive},
+            activationPercent: book.extensions?.risu_activationPercent,
+            loreCache: book.extensions?.risu_loreCache ?? null,
+            useRegex: book.use_regex ?? false,
+            folder: book.folder
+        })
+    }
+
+    return {
+        lorebook,
+        loresettings,
+        loreExt
+    }
+}
 
 
-async function createBaseV2(char:character) {
+
+function createBaseV2(char:character) {
     
     let charBook:charBookEntry[] = []
     for(const lore of char.globalLore){
@@ -1011,6 +1176,8 @@ async function createBaseV2(char:character) {
             name: lore.comment,
             comment: lore.comment,
             case_sensitive: caseSensitive,
+            mode: lore.mode ?? "normal",
+            folder: lore.folder,
         })
     }
     char.loreExt ??= {}
@@ -1078,7 +1245,7 @@ async function createBaseV2(char:character) {
 }
 
 
-export async function exportCharacterCard(char:character, type:'png'|'json'|'charx' = 'png', arg:{
+export async function exportCharacterCard(char:character, type:'png'|'json'|'charx'|'charxJpeg' = 'png', arg:{
     password?:string
     writer?:LocalWriter|VirtualWriter,
     spec?:'v2'|'v3'
@@ -1087,32 +1254,36 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
     const spec:'v2'|'v3' = arg.spec ?? 'v2' //backward compatibility
     try{
         char.image = ''
-        img = await reencodeImage(img)
+        img = type === 'png' ? (await reencodeImage(img)) : img
         const localWriter = arg.writer ?? (new LocalWriter())
         if(!arg.writer && type !== 'json'){
             const nameExt = {
                 'png': ['Image File', 'png'],
                 'json': ['JSON File', 'json'],
-                'charx': ['CharX File', 'charx']
+                'charx': ['CharX File', 'charx'],
+                'charxJpeg': ['CharX Embeded Jpeg', 'jpeg']
             }
             const ext = nameExt[type]
-            console.log(ext)
             await (localWriter as LocalWriter).init(ext[0], [ext[1]])
         }
-        const writer = type === 'charx' ? (new CharXWriter(localWriter)) : type === 'json' ? (new BlankWriter()) : (new PngChunk.streamWriter(img, localWriter))
+        const writer = (type === 'charx' || type === 'charxJpeg') ? (new CharXWriter(localWriter)) : type === 'json' ? (new BlankWriter()) : (new PngChunk.streamWriter(img, localWriter))
         await writer.init()
+        if(writer instanceof CharXWriter && type === 'charxJpeg'){
+            await writer.writeJpeg(img)
+        }
         let assetIndex = 0
         if(spec === 'v2'){
             const card = await createBaseV2(char)
             if(card.data.extensions.risuai.emotions && card.data.extensions.risuai.emotions.length > 0){
                 for(let i=0;i<card.data.extensions.risuai.emotions.length;i++){
                     alertStore.set({
-                        type: 'wait',
-                        msg: `Loading... (Adding Emotions ${i} / ${card.data.extensions.risuai.emotions.length})`
+                        type: 'progress',
+                        msg: 'Loading... (Adding Emotions)',
+                        submsg: (i / card.data.extensions.risuai.emotions.length * 100).toFixed(2)
                     })
                     const key = card.data.extensions.risuai.emotions[i][1]
                     const rData = await readImage(key)
-                    const b64encoded = Buffer.from(await convertImage(rData)).toString('base64')
+                    const b64encoded = Buffer.from(await compressImage(rData)).toString('base64')
                     assetIndex++
                     card.data.extensions.risuai.emotions[i][1] = `__asset:${assetIndex}`
                     await writer.write("chara-ext-asset_:" + assetIndex, b64encoded)
@@ -1123,12 +1294,13 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
             if(card.data.extensions.risuai.additionalAssets && card.data.extensions.risuai.additionalAssets.length > 0){
                 for(let i=0;i<card.data.extensions.risuai.additionalAssets.length;i++){
                     alertStore.set({
-                        type: 'wait',
-                        msg: `Loading... (Adding Additional Assets ${i} / ${card.data.extensions.risuai.additionalAssets.length})`
+                        type: 'progress',
+                        msg: 'Loading... (Adding Additional Assets)',
+                        submsg: (i / card.data.extensions.risuai.additionalAssets.length * 100).toFixed(2)
                     })
                     const key = card.data.extensions.risuai.additionalAssets[i][1]
                     const rData = await readImage(key)
-                    const b64encoded = Buffer.from(await convertImage(rData)).toString('base64')
+                    const b64encoded = Buffer.from(await compressImage(rData)).toString('base64')
                     assetIndex++
                     card.data.extensions.risuai.additionalAssets[i][1] = `__asset:${assetIndex}`
                     await writer.write("chara-ext-asset_:" + assetIndex, b64encoded)
@@ -1139,8 +1311,9 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
                 const keys = Object.keys(char.vits.files)
                 for(let i=0;i<keys.length;i++){
                     alertStore.set({
-                        type: 'wait',
-                        msg: `Loading... (Adding VITS ${i} / ${keys.length})`
+                        type: 'progress',
+                        msg: 'Loading... (Adding VITS)',
+                        submsg: (i / keys.length * 100).toFixed(2)
                     })
                     const key = keys[i]
                     const rData = await loadAsset(char.vits.files[key])
@@ -1166,11 +1339,13 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
         }
         else if(spec === 'v3'){
             const card = createBaseV3(char)
+            const seenPaths = new Set<string>()
             if(card.data.assets && card.data.assets.length > 0){
                 for(let i=0;i<card.data.assets.length;i++){
                     alertStore.set({
-                        type: 'wait',
-                        msg: `Loading... (Adding Assets ${i} / ${card.data.assets.length})`
+                        type: 'progress',
+                        msg: 'Loading... (Adding Assets)',
+                        submsg: (i / card.data.assets.length * 100).toFixed(2)
                     })
                     let key = card.data.assets[i].uri
                     let rData:Uint8Array
@@ -1186,12 +1361,12 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
                     }
                     assetIndex++
                     if(type === 'png'){
-                        const b64encoded = Buffer.from(await convertImage(rData)).toString('base64')
+                        const b64encoded = Buffer.from(await compressImage(rData)).toString('base64')
                         card.data.assets[i].uri = `__asset:${assetIndex}`
                         await writer.write("chara-ext-asset_:" + assetIndex, b64encoded)
                     }
                     else if(type === 'json'){
-                        const b64encoded = Buffer.from(await convertImage(rData)).toString('base64')
+                        const b64encoded = Buffer.from(await compressImage(rData)).toString('base64')
                         card.data.assets[i].uri = `data:application/octet-stream;base64,${b64encoded}`
                     }
                     else{
@@ -1255,15 +1430,52 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
                         }
 
                         let path = ''
-                        const name = `${assetIndex}`
-                        if(card.data.assets[i].ext === 'unknown'){
-                            path = `assets/${type}/image/${name}.png`
+                        let name = card.data.assets[i].name || `asset_${assetIndex}`
+                        if(name.length > 100){
+                            name = name.substring(0,100)
+                        }
+                        const ext = card.data.assets[i].ext === 'unknown' ? 'png' : card.data.assets[i].ext
+                        const baseDir = card.data.assets[i].ext === 'unknown'
+                            ? `assets/${type}/image`
+                            : `assets/${type}/${itype}`
+
+                        // Generate unique path to avoid duplicate filenames
+                        let uniqueName = name
+                        let suffix = 0
+                        while(seenPaths.has(`${baseDir}/${uniqueName}.${ext}`)){
+                            suffix++
+                            uniqueName = `${name}_${suffix}`
+                        }
+                        path = `${baseDir}/${uniqueName}.${ext}`
+                        seenPaths.add(path)
+
+                        card.data.assets[i].uri = 'embeded://' + path
+                        const imageType = getImageType(rData)
+                        const metaPath = `x_meta/${uniqueName}.json`
+                        if(imageType === 'PNG' && writer instanceof CharXWriter){
+                            const metadatas:Record<string,string> = {}
+                            const gen = PngChunk.readGenerator(rData)
+                            for await (const chunk of gen){
+                                if(!chunk || chunk instanceof AppendableBuffer){
+                                    continue
+                                }
+                                metadatas[chunk.key] = chunk.value
+                            }
+                            if(Object.keys(metadatas).length > 0){
+                                await writer.write(metaPath, Buffer.from(JSON.stringify(metadatas, null, 4)), 6)
+                            }
+                            else{
+                                await writer.write(metaPath, Buffer.from(JSON.stringify({
+                                    'type': imageType
+                                }), 'utf-8'), 6)
+                            }
                         }
                         else{
-                            path = `assets/${type}/${itype}/${name}.${card.data.assets[i].ext}`
+                            await writer.write(metaPath, Buffer.from(JSON.stringify({
+                                'type': imageType
+                            }), 'utf-8'), 6)
                         }
-                        card.data.assets[i].uri = 'embeded://' + path
-                        await writer.write(path, rData)
+                        await writer.write(path, Buffer.from(await compressImage(rData)))
                     }
                 }
             }
@@ -1279,7 +1491,7 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
                 msg: 'Loading... (Writing)'
             })
     
-            if(type === 'charx'){
+            if(type === 'charx' || type === 'charxJpeg'){
                 const md:RisuModule = {
                     name: `${char.name} Module`,
                     description: "Module for " + char.name,
@@ -1310,14 +1522,19 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
 
     }
     catch(e){
-        console.error(e, e.stack)
-        alertError(`${e}`)
+        alertError(e)
     }
+}
+
+// Extended LorebookEntry with Risuai specific fields
+type RisuLorebookEntry = LorebookEntry & {
+    mode?: string;
+    folder?: string;
 }
 
 export function createBaseV3(char:character){
     
-    let charBook:LorebookEntry[] = []
+    let charBook:RisuLorebookEntry[] = []
     let assets:Array<{
         type: string
         uri: string
@@ -1369,18 +1586,22 @@ export function createBaseV3(char:character){
         ext.risu_loreCache = lore.loreCache
 
         charBook.push({
-            keys: lore.key.split(',').map(r => r.trim()),
-            secondary_keys: lore.selective ? lore.secondkey.split(',').map(r => r.trim()) : undefined,
-            content: lore.content,
-            extensions: ext,
-            enabled: true,
-            insertion_order: lore.insertorder,
-            constant: lore.alwaysActive,
-            selective:lore.selective,
-            name: lore.comment,
-            comment: lore.comment,
-            case_sensitive: caseSensitive,
-            use_regex: lore.useRegex ?? false,
+            ...{
+                keys: lore.key.split(',').map(r => r.trim()),
+                secondary_keys: lore.selective ? lore.secondkey.split(',').map(r => r.trim()) : undefined,
+                content: lore.content,
+                extensions: ext,
+                enabled: true,
+                insertion_order: lore.insertorder,
+                constant: lore.alwaysActive,
+                selective:lore.selective,
+                name: lore.comment,
+                comment: lore.comment,
+                case_sensitive: caseSensitive,
+                use_regex: lore.useRegex ?? false,
+            } as LorebookEntry,
+            mode: lore.mode ?? "normal",
+            folder: lore.folder,
         })
     }
     char.loreExt ??= {}
@@ -1430,6 +1651,9 @@ export function createBaseV3(char:character){
                     vits: {},
                     lowLevelAccess: char.lowLevelAccess ?? false,
                     defaultVariables: char.defaultVariables ?? '',
+                    prebuiltAssetCommand: char.prebuiltAssetCommand ?? '',
+                    prebuiltAssetExclude: char.prebuiltAssetExclude ?? [],
+                    prebuiltAssetStyle: char.prebuiltAssetStyle ?? '',
                 },
                 depth_prompt: char.depth_prompt
             },
@@ -1470,7 +1694,7 @@ export async function shareRisuHub2(char:character, arg:{
             tagList.push("nsfw")
         }
     
-        await alertWait("Uploading...")
+        alertWait("Uploading...")
         
     
         let tags = tagList.filter((v, i) => {
@@ -1492,7 +1716,7 @@ export async function shareRisuHub2(char:character, arg:{
     
         const fetchPromise = fetch(hubURL + '/hub/realm/upload', {
             method: "POST",
-            body: writer.buf.buffer,
+            body: writer.buf.buffer as any,
             headers: {
                 "Content-Type": 'image/png',
                 "x-risu-api-version": "4",
@@ -1520,7 +1744,7 @@ export async function shareRisuHub2(char:character, arg:{
             setCurrentCharacter(currentChar)
         }   
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
     }
 
 }
@@ -1556,9 +1780,13 @@ export async function getRisuHub(arg:{
 }):Promise<hubType[]> {
     try {
         arg.search += ' __shared'
-        const stringArg = `search==${arg.search}&&page==${arg.page}&&nsfw==${arg.nsfw}&&sort==${arg.sort}&&web==${(!isNodeServer && !Capacitor.isNativePlatform() && !isTauri) ? 'web' : 'other'}`
+        const stringArg = `search==${arg.search}&&page==${arg.page}&&nsfw==${arg.nsfw}&&sort==${arg.sort}&&web==${(!isNodeServer && !isTauri) ? 'web' : 'other'}`
 
-        const da = await fetch(hubURL + '/realm/' + encodeURIComponent(stringArg))
+        const da = await fetch(hubURL + '/realm/' + encodeURIComponent(stringArg), {
+            headers: {
+                "x-risuai-info": appVer + ';' + (isNodeServer ? 'node' : (isTauri ? 'tauri' : 'web'))
+            }
+        })
         if(da.status !== 200){
             return []
         }
@@ -1586,7 +1814,7 @@ export async function downloadRisuHub(id:string, arg:{
                 msg: "Downloading..."
             })
         }
-        const res = await fetch("https://realm.risuai.net/api/v1/download/png-v3/" + id + '?cors=true', {
+        const res = await fetch("https://realm.risuai.net/api/v1/download/dynamic/" + id + '?cors=true', {
             headers: {
                 "x-risu-api-version": "4"
             }
@@ -1596,13 +1824,24 @@ export async function downloadRisuHub(id:string, arg:{
             return
         }
 
-        if(res.headers.get('content-type') === 'image/png'){
-            await importCharacterProcess({
-                name: 'realm.png',
-                data: res.body
-            })
-            checkCharOrder()
+        if(res.headers.get('content-type') === 'image/png' || res.headers.get('content-type') === 'application/zip' || res.headers.get('content-type') === 'application/charx'){
             let db = getDatabase()
+            if(res.headers.get('content-type') === 'application/zip' || res.headers.get('content-type') === 'application/charx'){
+                await importCharacterProcess({
+                    name: 'realm.charx',
+                    data: new Uint8Array(await res.arrayBuffer()),
+                    lightningRealmImport: db.lightningRealmImport,
+                })
+            }
+            else{
+                await importCharacterProcess({
+                    name: 'realm.png',
+                    data: res.body,
+                    lightningRealmImport: db.lightningRealmImport,
+                })
+            }
+            checkCharOrder()
+            db = getDatabase()
             if(db.characters[db.characters.length-1] && (db.goCharacterOnImport || arg.forceRedirect)){
                 const index = db.characters.length-1
                 characterFormatUpdate(index);
@@ -1631,6 +1870,7 @@ export async function downloadRisuHub(id:string, arg:{
         }
     } catch (error) {
         console.error(error)
+        console.log(error.stack)
         alertError("Error while importing")
     }
 }
@@ -1757,6 +1997,8 @@ interface charBookEntry{
     position?: 'before_char' | 'after_char' // whether the entry is placed before or after the character defs
     case_sensitive?:boolean
     use_regex?:boolean
+    mode?: string // Risuai mode field
+    folder?: string // Risuai folder field
 }
 
 interface RccCardMetaData{

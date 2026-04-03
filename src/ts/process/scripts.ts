@@ -1,15 +1,16 @@
 import { get } from "svelte/store";
 import { CharEmotion, selectedCharID } from "../stores.svelte";
-import { type character, type customscript, type groupChat, type Database, getDatabase } from "../storage/database.svelte";
+import { type character, type customscript, type groupChat, getDatabase, getCurrentCharacter, getCurrentChat } from "../storage/database.svelte";
 import { downloadFile } from "../globalApi.svelte";
 import { alertError, alertNormal } from "../alert";
 import { language } from "src/lang";
 import { selectSingleFile } from "../util";
-import { assetRegex, type CbsConditions, risuChatParser as risuChatParserOrg, type simpleCharacterArgument } from "../parser.svelte";
-import { runCharacterJS } from "../plugins/embedscript";
+import { assetRegex, type CbsConditions, risuChatParser as risuChatParserOrg, type simpleCharacterArgument } from "../parser/parser.svelte";
 import { getModuleAssets, getModuleRegexScripts } from "./modules";
 import { HypaProcesser } from "./memory/hypamemory";
-import { runLuaEditTrigger } from "./lua";
+import { runLuaEditTrigger } from "./scriptings";
+import { pluginV2 } from "../plugins/plugins.svelte";
+import { runTrigger } from "./triggers";
 
 const dreg = /{{data}}/g
 const randomness = /\|\|\|/g
@@ -59,29 +60,95 @@ export async function importRegex(o?:customscript[]):Promise<customscript[]>{
         }
 
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
     }
     return o
 }
 
 let bestMatchCache = new Map<string, string>()
+let processScriptCache = new Map<string, string>()
+
+function generateScriptCacheKey(scripts: customscript[], data: string, mode: ScriptMode, chatID = -1, cbsConditions: CbsConditions = {}) {
+    let hash = data + '|||' + mode + '|||';
+    for (const script of scripts) {
+        if(script.type !== mode){
+            continue
+        }
+        hash += `${script.flag?.includes('<cbs>') ? risuChatParser(script.in, { chatID: chatID, cbsConditions }) : script.in}|||${script.out}${chatID}|||${script.flag ?? ''}|||${script.ableFlag ? 1 : 0}`;
+    }
+    return hash;
+}
+
+function cacheScript(hash:string, result:string){
+    processScriptCache.set(hash, result)
+
+    if(processScriptCache.size > 1000){
+        processScriptCache.delete(processScriptCache.keys().next().value)
+    }
+
+}
+
+function getScriptCache(hash:string){
+    return processScriptCache.get(hash)
+}
+
+export function resetScriptCache(){
+    processScriptCache = new Map()
+}
 
 export async function processScriptFull(char:character|groupChat|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
     let db = getDatabase()
     let emoChanged = false
-    const scripts = (db.globalscript ?? []).concat(char.customscript).concat(getModuleRegexScripts())
-    data = await runCharacterJS({
-        code: char.virtualscript ?? null,
-        mode,
-        data,
-    })
-    data = await runLuaEditTrigger(char, mode, data)
+    data = await runLuaEditTrigger(char, mode, data, { index:chatID })
+
+    if(mode === 'editdisplay'){
+        const currentChar = getCurrentCharacter()
+        if(currentChar.type !== 'group'){
+            try{
+                const perf = performance.now()
+                const d = await runTrigger(currentChar, 'display', {
+                    chat: getCurrentChat(),
+                    displayMode: true,
+                    displayData: data
+                })
+    
+                data = d?.displayData ?? data
+                console.log('Trigger time', performance.now() - perf)
+            }
+            catch(e){
+                console.error(e)
+            }
+        }
+    }
+
+    if(pluginV2[mode].size > 0){
+        for(const plugin of pluginV2[mode]){
+            const res = await plugin(data)
+            if(res !== null && res !== undefined){
+                data = res
+            }
+        }
+    }
+
+    data = risuChatParser(data, { chatID: chatID, cbsConditions })
+    const scripts = (db.presetRegex ?? []).concat(char.customscript).concat(getModuleRegexScripts())
+    const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
+    const cached = getScriptCache(hash)
+    if(cached){
+        return {data: cached, emoChanged: false}
+    }
+    
     if(scripts.length === 0){
+        cacheScript(hash, data)
         return {data, emoChanged}
     }
     function executeScript(pscript:pScript){
         const script = pscript.script
         
+        if(script.in === ''){
+            return
+        }
+
         if(script.type === mode){
 
             let outScript2 = script.out.replaceAll("$n", "\n")
@@ -239,6 +306,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
                 for(const m of meta){
                     if(m.startsWith('order ')){
                         order = parseInt(m.substring(6))
+                        orderChanged = true
                     }
                     else{
                         actions.push(m)
@@ -275,7 +343,9 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
     
 
     if(db.dynamicAssets && (char.type === 'simple' || char.type === 'character') && char.additionalAssets && char.additionalAssets.length > 0){
-        if(!db.dynamicAssetsEditDisplay && mode === 'editdisplay'){
+        if((!db.dynamicAssetsEditDisplay && mode === 'editdisplay')
+            || mode === 'editinput' || mode === 'editprocess'){
+            cacheScript(hash, data)
             return {data, emoChanged}
         }
         const assetNames = char.additionalAssets.map((v) => v[0])
@@ -287,7 +357,7 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
             }
         }
 
-        const processer = new HypaProcesser('MiniLM')
+        const processer = new HypaProcesser()
         await processer.addText(assetNames)
         const matches = data.matchAll(assetRegex)
 
@@ -310,6 +380,8 @@ export async function processScriptFull(char:character|groupChat|simpleCharacter
             }
         }
     }
+
+    cacheScript(hash, data)
 
     return {data, emoChanged}
 }

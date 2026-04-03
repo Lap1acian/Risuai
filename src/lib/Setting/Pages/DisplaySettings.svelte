@@ -2,22 +2,22 @@
     import { language } from "src/lang";
     import { saveImage } from "src/ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
-    import { changeFullscreen, selectSingleFile, sleep } from "src/ts/util";
+    import { changeFullscreen, selectSingleFile } from "src/ts/util";
     import Check from "src/lib/UI/GUI/CheckInput.svelte";
     import Help from "src/lib/Others/Help.svelte";
     import SliderInput from "src/lib/UI/GUI/SliderInput.svelte";
     import SelectInput from "src/lib/UI/GUI/SelectInput.svelte";
     import OptionInput from "src/lib/UI/GUI/OptionInput.svelte";
     import { updateAnimationSpeed } from "src/ts/gui/animation";
-    import { changeColorScheme, colorSchemeList, exportColorScheme, importColorScheme, updateColorScheme, updateTextThemeAndCSS } from "src/ts/gui/colorscheme";
-    import { DownloadIcon, FolderUpIcon } from "lucide-svelte";
+    import { changeColorScheme, changeColorSchemeType, colorSchemeList, exportColorScheme, importColorScheme, updateColorScheme, updateTextThemeAndCSS } from "src/ts/gui/colorscheme";
+    import { DownloadIcon, HardDriveUploadIcon } from "@lucide/svelte";
     import { guiSizeText, updateGuisize } from "src/ts/gui/guisize";
     import TextInput from "src/lib/UI/GUI/TextInput.svelte";
     import ColorInput from "src/lib/UI/GUI/ColorInput.svelte";
   import TextAreaInput from "src/lib/UI/GUI/TextAreaInput.svelte";
-  import Arcodion from "src/lib/UI/Arcodion.svelte";
   import Button from "src/lib/UI/GUI/Button.svelte";
   import { CustomGUISettingMenuStore } from "src/ts/stores.svelte";
+  import { alertError } from "src/ts/alert";
 
     const onSchemeInputChange = (e:Event) => {
         changeColorScheme((e.target as HTMLInputElement).value)
@@ -93,7 +93,9 @@
 
     {#if DBState.db.colorSchemeName === "custom"}
     <div class="border border-darkborderc p-2 m-2 rounded-md">
-        <SelectInput className="mt-2" value={DBState.db.colorScheme.type} onchange={updateColorScheme}>
+        <SelectInput className="mt-2" value={DBState.db.colorScheme.type} onchange={(e) => {
+            changeColorSchemeType((e.target as HTMLInputElement).value as 'light'|'dark')
+        }}>
             <OptionInput value="light">Light</OptionInput>
             <OptionInput value="dark">Dark</OptionInput>
         </SelectInput>
@@ -133,7 +135,7 @@
             <ColorInput bind:value={DBState.db.colorScheme.textcolor2} oninput={updateColorScheme} />
             <span class="ml-2">Text Color 2</span>
         </div>
-        <div class="flex-grow flex justify-end">
+        <div class="grow flex justify-end">
             <button class="text-textcolor2 hover:text-green-500 mr-2 cursor-pointer" onclick={async (e) => {
                 exportColorScheme()
             }}>
@@ -142,7 +144,7 @@
             <button class="text-textcolor2 hover:text-green-500 cursor-pointer" onclick={async (e) => {
                 importColorScheme()
             }}>
-                <FolderUpIcon size={18}/>
+                <HardDriveUploadIcon size={18}/>
             </button>
         </div>
     </div>
@@ -201,7 +203,7 @@
     <SliderInput  min={50} max={200} bind:value={DBState.db.zoomsize} marginBottom/>
 
     <span class="text-textcolor">{language.lineHeight}</span>
-    <SliderInput  min={0.5} max={3} step={0.05} bind:value={DBState.db.lineHeight} marginBottom/>
+    <SliderInput  min={0.5} max={3} step={0.05} fixed={2} bind:value={DBState.db.lineHeight} marginBottom/>
 
     <span class="text-textcolor">{language.iconSize}</span>
     <SliderInput min={50} max={200} bind:value={DBState.db.iconsize} marginBottom/>
@@ -229,6 +231,9 @@
         <SliderInput min={1} max={500} step={1} bind:value={DBState.db.memoryLimitThickness} marginBottom />
     {/if}
 
+    <span class="text-textcolor">{language.settingsCloseButtonSize} <Help key="settingsCloseButtonSize"/></span>
+    <SliderInput min={16} max={48} step={1} bind:value={DBState.db.settingsCloseButtonSize} marginBottom />
+
 {/if}
 
 {#if submenu === 2 || submenu === -1}
@@ -242,7 +247,20 @@
     </div>
 
     <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.showFirstMessagePages} name={language.showFirstMessagePages}/>
+    </div>
+
+    <div class="flex items-center mt-2">
         <Check bind:check={DBState.db.hideRealm} name={language.hideRealm}/>
+    </div>
+
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.hideAllImages} name={language.hideAllImages}/>
+        <Help key="hideAllImagesDesc"/>
+    </div>
+
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.showFolderName} name={language.showFolderNameInIcon}/>
     </div>
 
     <div class="flex items-center mt-2">
@@ -266,6 +284,10 @@
     <div class="flex items-center mt-2">
         <Check bind:check={DBState.db.playMessage} name={language.playMessage}/>
         <span> <Help key="msgSound" name={language.playMessage}/></span>
+    </div>
+
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.playMessageOnTranslateEnd } name={language.playMessageOnTranslateEnd}/>
     </div>
 
     <div class="flex items-center mt-2">
@@ -299,6 +321,14 @@
         <Check bind:check={DBState.db.textScreenRounded} name={language.textScreenRound}/>
     </div>
 
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.showSavingIcon} name={language.showSavingIcon}/>
+    </div>
+
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.showPromptComparison} name={language.showPromptComparison}/>
+    </div>
+
     {#if DBState.db.textScreenBorder}
         <div class="flex items-center mt-2">
             <Check check={true} onChange={() => {
@@ -319,6 +349,10 @@
         <Check bind:check={DBState.db.useChatCopy} name={language.useChatCopy}/>
     </div>
 
+    <!-- <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.logShare} name={language.logShare}/>
+    </div> -->
+
     <div class="flex items-center mt-2">
         <Check bind:check={DBState.db.useAdditionalAssetsPreview} name={language.useAdditionalAssetsPreview}/>
     </div>
@@ -336,20 +370,24 @@
     </div>
 
     <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.blockquoteStyling} name={language.blockquoteStyling}/>
+    </div>
+
+    <div class="flex items-center mt-2">
         <Check bind:check={DBState.db.customQuotes} name={language.customQuotes}/>
     </div>
 
     {#if DBState.db.customQuotes}
-        <span class="text-textcolor mt-4">{language.leadingSingleQuote}</span>
+        <span class="text-textcolor mt-4">{language.leadingDoubleQuote}</span>
         <TextInput bind:value={DBState.db.customQuotesData[0]} />
 
-        <span class="text-textcolor mt-4">{language.trailingSingleQuote}</span>
+        <span class="text-textcolor mt-4">{language.trailingDoubleQuote}</span>
         <TextInput bind:value={DBState.db.customQuotesData[1]} />
 
-        <span class="text-textcolor mt-4">{language.leadingDoubleQuote}</span>
+        <span class="text-textcolor mt-4">{language.leadingSingleQuote}</span>
         <TextInput bind:value={DBState.db.customQuotesData[2]} />
 
-        <span class="text-textcolor mt-4">{language.trailingDoubleQuote}</span>
+        <span class="text-textcolor mt-4">{language.trailingSingleQuote}</span>
         <TextInput bind:value={DBState.db.customQuotesData[3]} />
     {/if}
 
@@ -358,16 +396,36 @@
         <Help key="betaMobileGUI"/>
     </div>
 
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.menuSideBar} name={language.menuSideBar}/>
+    </div>
+
+    <div class="flex items-center mt-2">
+        <Check bind:check={DBState.db.notification} name={language.notification} onChange={async (e) => {
+            let hasPermission = {state: 'denied'}
+            try {
+                hasPermission = await navigator.permissions.query({name: 'notifications'})                
+            } catch (error) {
+                //for browsers that do not support permissions api
+            }
+            if(!DBState.db.notification){
+                return
+            }
+            if(hasPermission.state === 'denied'){
+                const permission = await Notification.requestPermission()
+                if(permission === 'denied'){
+                    alertError(language.permissionDenied)
+                    DBState.db.notification = false
+                }
+            }
+        }}/>
+    </div>
+
     {#if DBState.db.showUnrecommended}
         <div class="flex items-center mt-2">
             <Check bind:check={DBState.db.useChatSticker} name={language.useChatSticker}/>
             <Help key="unrecommended" name={language.useChatSticker} unrecommended/>
         </div>
-
-        <div class="flex items-center mt-2">
-            <Check bind:check={DBState.db.useAdvancedEditor} name={language.useAdvancedEditor}/>
-            <Help key="unrecommended" unrecommended/>
-        </div>    
     {/if}
 
     <span class="text-textcolor mt-4">{language.customCSS}<Help key="customCSS" /></span>

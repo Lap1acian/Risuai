@@ -2,7 +2,7 @@
     import { getCustomBackground, getEmotion } from "../../ts/util";
     
     import { DBState } from 'src/ts/stores.svelte';
-    import { CharEmotion, ShowVN, selectedCharID } from "../../ts/stores.svelte";
+    import { CharEmotion, selectedCharID } from "../../ts/stores.svelte";
     import ResizeBox from './ResizeBox.svelte'
     import DefaultChatScreen from "./DefaultChatScreen.svelte";
     import defaultWallpaper from '../../etc/bg.jpg'
@@ -10,7 +10,6 @@
     import TransitionImage from "./TransitionImage.svelte";
     import BackgroundDom from "./BackgroundDom.svelte";
     import SideBarArrow from "../UI/GUI/SideBarArrow.svelte";
-    import VisualNovelMain from "../VisualNovel/VisualNovelMain.svelte";
     import ModuleChatMenu from "../Setting/Pages/Module/ModuleChatMenu.svelte";
     let openChatList = $state(false)
     let openModuleList = $state(false)
@@ -33,10 +32,8 @@
     });
 </script>
 
-{#if $ShowVN}
-    <VisualNovelMain />
-{:else if DBState.db.theme === 'waifu'}
-    <div class="flex-grow h-full flex justify-center relative" style="{bgImg.length < 4 ? wallPaper : bgImg}">
+{#if DBState.db.theme === 'waifu'}
+    <div class="grow h-full flex justify-center relative" style="{bgImg.length < 4 ? wallPaper : bgImg}">
         <SideBarArrow />
         <BackgroundDom />
         {#if $selectedCharID >= 0}
@@ -51,7 +48,7 @@
         </div>
     </div>
 {:else if DBState.db.theme === 'waifuMobile'}
-    <div class="flex-grow h-full relative" style={bgImg.length < 4 ? wallPaper : bgImg}>
+    <div class="grow h-full relative" style={bgImg.length < 4 ? wallPaper : bgImg}>
         <SideBarArrow />
         <BackgroundDom />
         <div class="w-full absolute z-10 bottom-0 left-0"
@@ -69,7 +66,7 @@
         {/if}
     </div>
 {:else}
-    <div class="flex-grow h-full min-w-0 relative justify-center flex">
+    <div class="grow h-full min-w-0 relative justify-center flex">
         <SideBarArrow />
         <BackgroundDom />
         <div style={bgImg} class="h-full w-full" class:max-w-6xl={DBState.db.classicMaxWidth}>

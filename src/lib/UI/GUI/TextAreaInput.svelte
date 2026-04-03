@@ -1,5 +1,5 @@
 <div 
-    class={"border border-darkborderc relative n-scroll focus-within:border-borderc rounded-md shadow-sm text-textcolor bg-transparent focus-within:ring-borderc focus-within:ring-2 focus-within:outline-none transition-colors duration-200 z-20 focus-within:z-40" + ((className) ? (' ' + className) : '')} 
+    class={"border border-darkborderc relative n-scroll focus-within:border-borderc rounded-md shadow-xs text-textcolor bg-transparent focus-within:ring-borderc focus-within:ring-2 focus-within:outline-hidden transition-colors duration-200 z-20 focus-within:z-40" + ((className) ? (' ' + className) : '')} 
     class:text-sm={size === 'sm' || (size === 'default' && $textAreaTextSize === 1)}
     class:text-md={size === 'md' || (size === 'default' && $textAreaTextSize === 2)}
     class:text-lg={size === 'lg' || (size === 'default' && $textAreaTextSize === 3)}
@@ -38,9 +38,9 @@
         hideAutoComplete()
     }}
 >
-    {#if !highlight}
+    {#if !highlight || $disableHighlight}
         <textarea
-            class="w-full h-full bg-transparent focus-within:outline-none resize-none absolute top-0 left-0 z-50 overflow-y-auto"
+            class="w-full h-full bg-transparent focus-within:outline-hidden resize-none absolute top-0 left-0 z-50 overflow-y-auto"
             class:px-4={padding}
             class:py-2={padding}
             {autocomplete}
@@ -65,50 +65,67 @@
                     value = e.currentTarget.value
                     onInput()
                 }
+                onchange()
             }}
-></textarea>
-    {:else if isFirefox}
-        <div
-            class="w-full h-full bg-transparent focus-within:outline-none resize-none absolute top-0 left-0 z-50 overflow-y-auto px-4 py-2 break-words whitespace-pre-wrap"
-            contenteditable="true"
-            bind:textContent={value}
-            onkeydown={(e) => {
-                handleKeyDown(e)
-                onInput()
-            }}
-            oninput={(e) => {
-                autoComplete()
-            }}
-            onpaste={(e) => {
-                e.preventDefault()
-                const text = e.clipboardData.getData('text/plain')
-                if(text){
-                    insertTextAtSelection(text)
+            onkeydown={async (e) => {
+                if(
+                    (e.ctrlKey || e.shiftKey || e.altKey)    
+                    && hotkeyMatches(DBState.db.hotkeys.find(hk => hk.action === 'popupEditor'), e)
+                ){
+                    e.preventDefault()
+                    popUpEditorStore.value = value
+                    popUpEditorStore.mode = 'default'
+                    popUpEditorStore.open = true
+
+                    //lazy wait
+                    while(popUpEditorStore.open){
+                        await sleep(100)
+                    }
+
+                    value = popUpEditorStore.value
+                    onInput()
                 }
             }}
-            bind:this={inputDom}
-            translate="no"
-            role="textbox"
-            tabindex="0"
-        >{value ?? ''}</div>
-    {:else}
-        <div
-            class="w-full h-full bg-transparent focus-within:outline-none resize-none absolute top-0 left-0 z-50 overflow-y-auto px-4 py-2 break-words whitespace-pre-wrap"
-            contenteditable="plaintext-only"
-            bind:innerText={value}
-            onkeydown={(e) => {
-                handleKeyDown(e)
-                onInput()
+
+            oncontextmenu={(e) => {
+                if(DBState.db.longPressToPopupEditor){
+                    e.preventDefault()
+                    popUpEditorStore.value = value
+                    popUpEditorStore.mode = 'default'
+                    popUpEditorStore.open = true
+
+                    //lazy wait
+                    const checkInterval = setInterval(() => {
+                        if(!popUpEditorStore.open){
+                            value = popUpEditorStore.value
+                            onInput()
+                            clearInterval(checkInterval)
+                        }
+                    }, 100)
+                }
             }}
-            oninput={(e) => {
-                autoComplete()
-            }}
-            bind:this={inputDom}
-            translate="no"
-            role="textbox"
-            tabindex="0"
-        >{value ?? ''}</div>
-    {/if}
+></textarea>
+{:else}
+    <div
+        class="w-full h-full bg-transparent focus-within:outline-hidden resize-none absolute top-0 left-0 z-50 overflow-y-auto px-4 py-2 wrap-break-word whitespace-pre-wrap"
+        contenteditable="true"
+        bind:textContent={value}
+        onkeydown={(e) => {
+            handleKeyDown(e)
+            onInput()
+        }}
+        role="textbox"
+        tabindex="0"
+        oninput={(e) => {
+            autoComplete()
+        }}
+        onchange={(e) => {
+            onchange()
+        }}
+        bind:this={inputDom}
+        translate="no"
+    >{value ?? ''}</div>
+{/if}
     <div class="hidden absolute z-100 bg-bgcolor border border-darkborderc p-2 flex-col" bind:this={autoCompleteDom}>
         {#each autocompleteContents as content, i}
             <button class="w-full text-left py-1 px-2 bg-bgcolor" class:text-blue-500={selectingAutoComplete === i} onclick={() => {
@@ -119,10 +136,12 @@
 </div>
 <script lang="ts">
     import { textAreaSize, textAreaTextSize } from 'src/ts/gui/guisize'
-    import { highlighter, getNewHighlightId, removeHighlight, AllCBS, decorators } from 'src/ts/gui/highlight'
-    import { isMobile } from 'src/ts/globalApi.svelte';
-    import { isFirefox, sleep } from 'src/ts/util';
+    import { highlighter, getNewHighlightId, removeHighlight, AllCBS } from 'src/ts/gui/highlight'
+    import { sleep } from 'src/ts/util';
     import { onDestroy, onMount } from 'svelte';
+  import { DBState, disableHighlight, popUpEditorStore } from 'src/ts/stores.svelte';
+  import { isMobile } from 'src/ts/platform'
+    import { hotkeyMatches } from 'src/ts/hotkey';
     interface Props {
         size?: 'xs'|'sm'|'md'|'lg'|'xl'|'default';
         autocomplete?: 'on'|'off';
@@ -137,6 +156,7 @@
         className?: string;
         optimaizedInput?: boolean;
         highlight?: boolean;
+        onchange?: () => void;
     }
 
     let {
@@ -152,9 +172,12 @@
         height = 'default',
         className = '',
         optimaizedInput = true,
-        highlight = false
+        highlight = false,
+        onchange = () => {}
     }: Props = $props();
     let selectingAutoComplete = $state(0)
+    // TODO: Review if highlight prop can change dynamically - if so, this needs to be reactive
+    // svelte-ignore state_referenced_locally
     let highlightId = highlight ? getNewHighlightId() : 0
     let inpa = $state(0)
     let highlightDom: HTMLDivElement = $state()
@@ -163,7 +186,7 @@
     let autocompleteContents:string[] = $state([])
     let inputDom: HTMLDivElement = $state()
 
-    const autoComplete = (type:'cbs'|'decorator'|'both' = 'both') => {
+    const autoComplete = () => {
         if(isMobile){
             return
         }
@@ -178,24 +201,14 @@
 
         if(range){
             const qValue = (range.startContainer).textContent
-            const splited = qValue.substring(0, range.startOffset).split(type === 'decorator' ? '@@' : '{{')
+            const splited = qValue.substring(0, range.startOffset).split('{{')
             if(splited.length === 1){
-                if(type === 'both'){
-                    return autoComplete('decorator')
-                }
                 hideAutoComplete()
                 return
             }
             const qText = splited.pop()
-            let filtered = (type === 'decorator' ? decorators : AllCBS).filter((cb) => cb.startsWith(qText))
-            if(type === 'decorator'){
-                filtered = filtered.map((cb) => '@' + cb)
-            }
-
+            let filtered = AllCBS.filter((cb) => cb.startsWith(qText))
             if(filtered.length === 0){
-                if(type === 'both'){
-                    return autoComplete('decorator')
-                }
                 hideAutoComplete()
                 return
             }
@@ -225,11 +238,8 @@
             let contentStart = content.substring(0, range.startOffset)
             let contentEnd = content.substring(range.startOffset)
             if(type === 'autoComplete'){
-                contentStart = contentStart.substring(0, contentStart.lastIndexOf(insertContent.startsWith('@') ? '@@' : '{{'))
-                if(insertContent.startsWith('@')){
-                    insertContent = `@${insertContent}`
-                }
-                else if(insertContent.endsWith(':')){
+                contentStart = contentStart.substring(0, contentStart.lastIndexOf('{{'))
+                if(insertContent.endsWith(':')){
                     insertContent = `{{${insertContent}:`
                 }
                 else if(insertContent.startsWith('#')){
@@ -296,7 +306,7 @@
                     return
             }
         }
-        if(e.key === 'Enter' && isFirefox){
+        if(e.key === 'Enter'){
             e.stopPropagation()
             e.preventDefault()
             insertTextAtSelection('\n')

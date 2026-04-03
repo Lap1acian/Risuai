@@ -8,7 +8,13 @@
     sideBarClosing,
     sideBarStore,
     OpenRealmStore,
-    PlaygroundStore
+    PlaygroundStore,
+
+    QuickSettings,
+
+    additionalHamburgerMenu
+
+
   } from "../../ts/stores.svelte";
     import { setDatabase, type folder } from "../../ts/storage/database.svelte";
     import { DBState } from 'src/ts/stores.svelte';
@@ -23,7 +29,8 @@
     FolderOpenIcon,
     HomeIcon,
     WrenchIcon,
-  } from "lucide-svelte";
+    User2Icon,
+  } from "@lucide/svelte";
     import {
   addCharacter,
     changeChar,
@@ -31,19 +38,19 @@
   } from "../../ts/characters";
     import CharConfig from "./CharConfig.svelte";
     import { language } from "../../lang";
-    import { onDestroy } from "svelte";
-    import { isEqual } from "lodash";
+    import isEqual from "lodash/isEqual";
     import SidebarAvatar from "./SidebarAvatar.svelte";
     import BaseRoundedButton from "../UI/BaseRoundedButton.svelte";
-    import { get } from "svelte/store";
-    import { getCharacterIndexObject } from "src/ts/util";
+    import { getCharacterIndexObject, selectSingleFile } from "src/ts/util";
     import { v4 } from "uuid";
-    import { checkCharOrder } from "src/ts/globalApi.svelte";
+    import { checkCharOrder, getFileSrc, saveAsset } from "src/ts/globalApi.svelte";
     import { alertInput, alertSelect } from "src/ts/alert";
     import SideChatList from "./SideChatList.svelte";
     import { ConnectionIsHost, ConnectionOpenStore, RoomIdStore } from "src/ts/sync/multiuser";
   import { sideBarSize } from "src/ts/gui/guisize";
   import DevTool from "./DevTool.svelte";
+    import QuickSettingsGui from "../Others/QuickSettingsGUI.svelte";
+    import PluginDefinedIcon from "../Others/PluginDefinedIcon.svelte";
   let sideBarMode = $state(0);
   let editMode = $state(false);
   let menuMode = $state(0);
@@ -58,7 +65,7 @@
   }
 
   type sortTypeNormal = { type:'normal',img: string, index: number, name:string }
-  type sortType =  sortTypeNormal|{type:'folder',folder:sortTypeNormal[],id:string, name:string, color:string}
+  type sortType =  sortTypeNormal|{type:'folder',folder:sortTypeNormal[],id:string, name:string, color:string, img?:string}
   let charImages: sortType[] = $state([]);
   let IconRounded = $state(false)
   let openFolders:string[] = $state([])
@@ -108,7 +115,8 @@
           type: "folder",
           id: folder.id,
           name: folder.name,
-          color: folder.color
+          color: folder.color,
+          img: folder.imgFile,
         });
       }
     }
@@ -138,7 +146,7 @@
       const da = db.characterOrder[mainIndex.index]
       if(typeof(da) !== 'string'){
         mainId = da.id
-        movingFolder = safeStructuredClone($state.snapshot(da))
+        movingFolder = $state.snapshot(da)
         if(targetIndex.folder){
           return
         }
@@ -212,6 +220,58 @@
     return -1
   }
 
+  function scrollToActiveCharacter() {
+    const selectedId = $selectedCharID
+    if (selectedId === -1) return
+    
+    const characterId = DBState.db.characters[selectedId]?.chaId
+    if (!characterId) return
+    
+    let targetFolderId: string | null = null
+    
+    for (const item of charImages) {
+      if (item.type === 'folder') {
+        const foundChar = item.folder.find(c => 
+          DBState.db.characters[c.index]?.chaId === characterId
+        )
+        if (foundChar) {
+          targetFolderId = item.id
+          break
+        }
+      }
+    }
+    
+    if (targetFolderId && !openFolders.includes(targetFolderId)) {
+      openFolders.push(targetFolderId)
+      openFolders = openFolders
+    }
+    
+    setTimeout(() => {
+      const activeElement = document.querySelector(`[data-char-id="${characterId}"]`)
+      if (activeElement) {
+        activeElement.scrollIntoView({ 
+          behavior: 'smooth', 
+          block: 'start' 
+        })
+      }
+    }, 100)
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return
+    
+    const handler = () => {
+      scrollToActiveCharacter()
+    }
+    
+    window.addEventListener('scrollToActiveCharacter', handler)
+    
+    return () => {
+      window.removeEventListener('scrollToActiveCharacter', handler)
+    }
+  })
+
+
   const createFolder = (mainIndex:DragData, targetIndex:DragData) => {
     if(mainIndex.index === targetIndex.index && mainIndex.folder === targetIndex.folder){
       return
@@ -265,6 +325,7 @@
   }
   const avatarDragStart = (ind:DragData, e:DragEv) => {
     e.dataTransfer.setData('text/plain', '');
+    e.dataTransfer.setData('application/x-risu-internal', 'true');
     currentDrag = ind
     const avatar = e.currentTarget.querySelector('.avatar')
     if(avatar){
@@ -292,7 +353,7 @@
     return false
   }
 </script>
-
+{#if DBState.db.menuSideBar}
 <div
   class="h-full w-20 min-w-20 flex-col items-center bg-bgcolor text-textcolor shadow-lg relative rs-sidebar"
   class:editMode
@@ -301,8 +362,81 @@
   class:hidden={hidden}
   class:flex={!hidden}
 >
+<button
+  class="flex items-center justify-center py-2 flex-col gap-1 w-full mt-4"
+  class:text-textcolor2={!(
+    $selectedCharID < 0 &&
+    $PlaygroundStore === 0 &&
+    !$settingsOpen
+  )}
+  onclick={() => {
+    reseter();
+    selectedCharID.set(-1)
+    PlaygroundStore.set(0)
+    OpenRealmStore.set(false)
+  }}
+>
+  <HomeIcon />
+  <span class="text-xs">{language.home}</span>
+</button>
+<button
+  class="flex items-center justify-center py-2 flex-col gap-1 w-full"
+  class:text-textcolor2={!$settingsOpen}
+  onclick={() => {
+    if ($settingsOpen) {
+      reseter();
+      settingsOpen.set(false);
+    } else {
+      reseter();
+      settingsOpen.set(true);
+    }
+  }}
+>
+  <Settings />
+  <span class="text-xs">{language.settings}</span>
+</button>
+<button
+  class="flex items-center justify-center py-2 flex-col gap-1 w-full"
+  class:text-textcolor2={!(
+    $selectedCharID >= 0
+  )}
+  onclick={() => {
+    reseter();
+    openGrid();
+
+  }}
+>
+  <User2Icon />
+  <span class="text-xs">{language.character}</span>
+</button>
+<button
+  class="flex items-center justify-center py-2 flex-col gap-1 w-full"
+  class:text-textcolor2={!(
+    $selectedCharID < 0 &&
+    $PlaygroundStore !== 0
+  )}
+  onclick={() => {
+    reseter();
+    selectedCharID.set(-1)
+    PlaygroundStore.set(1)
+  }}
+>
+  <ShellIcon />
+  <span class="text-xs">{language.playground.playground}</span>
+</button>
+</div>
+{:else}
+<div
+  class="h-full w-20 min-w-20 flex-col items-center bg-bgcolor text-textcolor shadow-lg relative rs-sidebar"
+  class:editMode
+  class:risu-sub-sidebar={$sideBarClosing}
+  class:risu-sub-sidebar-close={$sideBarClosing}
+  class:hidden={hidden}
+  class:flex={!hidden}
+>
+  {#if !DBState.db.hamburgerButtonBottom}
   <button
-    class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer text-white mt-2 items-center justify-center rounded-md bg-textcolor2 transition-colors hover:bg-green-500"
+    class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer text-white mt-2 items-center justify-center rounded-md bg-textcolor2 transition-colors hover:bg-blue-500"
     onclick={() => {
       menuMode = 1 - menuMode;
     }}><ListIcon />
@@ -341,6 +475,17 @@
           PlaygroundStore.set(1)
         }}
       ><ShellIcon /></BarIcon>
+      {#each additionalHamburgerMenu as menu}
+        <div class="mt-2"></div>
+        <BarIcon
+          onClick={() => {
+            reseter();
+            menu.callback();
+          }}>
+            <PluginDefinedIcon ico={menu} />
+          </BarIcon
+        >
+      {/each}
       <div class="mt-2"></div>
       <BarIcon
         onClick={() => {
@@ -351,8 +496,9 @@
     </div>
     {/if}
   </div>
-  <div class="flex flex-grow w-full flex-col items-center overflow-x-hidden overflow-y-auto pr-0">
-    <div class="h-4 min-h-4 w-14" ondragover={(e) => {
+  {/if}
+  <div class="flex grow w-full flex-col items-center overflow-x-hidden overflow-y-auto pr-0">
+    <div class="h-4 min-h-4 w-14" role="listitem" ondragover={(e) => {
       e.preventDefault()
       e.dataTransfer.dropEffect = 'move'
       e.currentTarget.classList.add('bg-green-500')
@@ -368,6 +514,7 @@
     }} ondragenter={preventAll}></div>
     {#each charImages as char, ind}
       <div class="group relative flex items-center px-2"
+        role="listitem"
         draggable="true"
         ondragstart={(e) => {avatarDragStart({index:ind}, e)}}
         ondragover={avatarDragOver}
@@ -379,6 +526,7 @@
         />
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <div
+            role="button" tabindex="0"
             onclick={() => {
               if(char.type === "normal"){
                 changeChar(char.index, {reseter});
@@ -391,19 +539,24 @@
                 }
               }
             }}
-            tabindex="0"
           >
           {#if char.type === 'normal'}
-            <SidebarAvatar src={char.img ? getCharImage(char.img, "plain") : "/none.webp"} size="56" rounded={IconRounded} name={char.name} />
+            <SidebarAvatar 
+              src={char.img ? getCharImage(char.img, "plain") : "/none.webp"} 
+              size="56" 
+              rounded={IconRounded} 
+              name={char.name}
+              chaId={DBState.db.characters[char.index]?.chaId}
+            />
           {:else if char.type === "folder"}
             {#key char.color}
             {#key char.name}
-              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color}
+              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.img ? getCharImage(char.img, "plain") : ""}
               oncontextmenu={async (e) => {
                 e.preventDefault()
-                const sel = parseInt(await alertSelect([language.renameFolder,language.changeFolderColor,language.cancel]))
+                const sel = parseInt(await alertSelect([language.renameFolder,language.changeFolderColor,language.changeFolderImage,language.cancel]))
                 if(sel === 0){
-                  const v = await alertInput(language.changeFolderName)
+                  const v = await alertInput(language.changeFolderName, [], char.name)
                   const db = DBState.db
                   if(v){
                     const oder = db.characterOrder[ind]
@@ -427,6 +580,40 @@
                   db.characterOrder[ind] = oder
                   setDatabase(db)
                 }
+                else if(sel === 2) {
+                  const sel = parseInt(await alertSelect(['Reset to Default Image', 'Select Image File']))
+                  const db = DBState.db
+                  const oder = db.characterOrder[ind]
+                  if(typeof(oder) === 'string'){
+                    return
+                  }
+
+                  switch (sel) {
+                    case 0:
+                      oder.imgFile = null
+                      oder.img = ''
+                      break;
+                  
+                    case 1:
+                      const folderImage = await selectSingleFile([
+                        'png',
+                        'jpg',
+                        'webp',
+                      ])
+
+                      if(!folderImage) {
+                        return
+                      }
+
+                      const folderImageData = await saveAsset(folderImage.data)
+
+                      oder.imgFile = folderImageData
+                      oder.img = await getFileSrc(folderImageData)
+                      db.characterOrder[ind] = oder
+                      setDatabase(db)
+                      break;
+                  }
+                }
               }}
               onClick={() => {
                 if(char.type !== 'folder'){
@@ -440,7 +627,11 @@
                 }
                 openFolders = openFolders
               }}>
-                {#if openFolders.includes(char.id)}
+                {#if DBState.db.showFolderName}
+                  <div class="h-full w-full flex justify-center items-center">
+                    <span class="hyphens-auto truncate font-bold">{char.name}</span>
+                  </div>
+                {:else if openFolders.includes(char.id)}
                   <FolderOpenIcon />
                 {:else}
                   <FolderIcon />
@@ -454,16 +645,17 @@
       {#if char.type === 'folder' && openFolders.includes(char.id)}
         {#key char.color}
         <div class="p-1 flex flex-col items-center py-1 mt-1 rounded-lg relative">
-          <div class="absolute top-0 left-1  border border-selected w-full h-full rounded-lg z-0 bg-opacity-20"
-          class:bg-darkbg={char.color === 'default' || char.color === ''}
-          class:bg-red-700={char.color === 'red'}
-          class:bg-yellow-700={char.color === 'yellow'}
-          class:bg-green-700={char.color === 'green'}
-          class:bg-blue-700={char.color === 'blue'}
-          class:bg-indigo-700={char.color === 'indigo'}
-          class:bg-purple-700={char.color === 'purple'}
-          class:bg-pink-700={char.color === 'pink'}></div>
-          <div class="h-4 min-h-4 w-14 relative z-10" ondragover={(e) => {
+          <div class="absolute top-0 left-1 border border-selected w-full h-full rounded-lg z-0 {
+            char.color === 'red' ? 'bg-red-700/20' :
+            char.color === 'yellow' ? 'bg-yellow-700/20' :
+            char.color === 'green' ? 'bg-green-700/20' :
+            char.color === 'blue' ? 'bg-blue-700/20' :
+            char.color === 'indigo' ? 'bg-indigo-700/20' :
+            char.color === 'purple' ? 'bg-purple-700/20' :
+            char.color === 'pink' ? 'bg-pink-700/20' :
+            'bg-darkbg/20'
+          }"></div>
+          <div class="h-4 min-h-4 w-14 relative z-10" role="listitem" ondragover={(e) => {
             e.preventDefault()
             e.dataTransfer.dropEffect = 'move'
             e.currentTarget.classList.add('bg-green-500')
@@ -479,6 +671,7 @@
           }} ondragenter={preventAll}></div>
           {#each char.folder as char2, ind}
               <div class="group relative flex items-center px-2 z-10"
+              role="listitem"
               draggable="true"
               ondragstart={(e) => {if(char.type === 'folder'){avatarDragStart({index: ind, folder:char.id}, e)}}}
               ondragover={avatarDragOver}
@@ -490,6 +683,7 @@
               />
               <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
               <div
+                  role="button" tabindex="0"
                   onclick={() => {
                     if(char2.type === "normal"){
                       changeChar(char2.index, {reseter});
@@ -502,12 +696,17 @@
                       }
                     }
                   }}
-                  tabindex="0"
                 >
-                <SidebarAvatar src={char2.img ? getCharImage(char2.img, "plain") : "/none.webp"} size="56" rounded={IconRounded} name={char2.name}/>
+                <SidebarAvatar 
+                  src={char2.img ? getCharImage(char2.img, "plain") : "/none.webp"} 
+                  size="56" 
+                  rounded={IconRounded} 
+                  name={char2.name}
+                  chaId={DBState.db.characters[char2.index]?.chaId}
+                />
               </div>
             </div>
-            <div class="h-4 min-h-4 w-14 relative z-20" ondragover={(e) => {
+            <div class="h-4 min-h-4 w-14 relative z-20" role="listitem" ondragover={(e) => {
               e.preventDefault()
               e.dataTransfer.dropEffect = 'move'
               e.currentTarget.classList.add('bg-green-500')
@@ -525,7 +724,7 @@
         </div>
         {/key}
       {/if}
-      <div class="h-4 min-h-4 w-14" ondragover={((e) => {
+      <div class="h-4 min-h-4 w-14" role="listitem" ondragover={((e) => {
         e.preventDefault()
         e.dataTransfer.dropEffect = 'move'
         e.currentTarget.classList.add('bg-green-500')
@@ -540,7 +739,7 @@
         }
       }} ondragenter={preventAll}></div>
     {/each}
-    <div class="flex flex-col items-center space-y-2 px-2">
+    <div class="flex flex-col items-center gap-2 px-2">
       <BaseRoundedButton
         onClick={async () => {
           addCharacter({reseter}) 
@@ -558,7 +757,71 @@
       >
     </div>
   </div>
+  {#if DBState.db.hamburgerButtonBottom}
+  <div class="border-t border-t-selected w-full relative text-white ">
+    {#if menuMode === 1}
+      <div class="absolute bottom-full w-20 min-w-20 flex border-t-selected border-t bg-bgcolor flex-col items-center pt-2 rounded-t-md z-20 pb-2">
+        <BarIcon
+        onClick={() => {
+          if ($settingsOpen) {
+            reseter();
+            settingsOpen.set(false);
+          } else {
+            reseter();
+            settingsOpen.set(true);
+          }
+        }}><Settings /></BarIcon
+      >
+      <div class="mt-2"></div>
+      <BarIcon
+        onClick={() => {
+          reseter();
+          selectedCharID.set(-1)
+          PlaygroundStore.set(0)
+          OpenRealmStore.set(false)
+        }}><HomeIcon /></BarIcon>
+      <div class="mt-2"></div>
+      <BarIcon
+        onClick={() => {
+          reseter()
+          if($selectedCharID === -1 && $PlaygroundStore !== 0){
+            PlaygroundStore.set(0)
+            return
+          }
+          selectedCharID.set(-1)
+          PlaygroundStore.set(1)
+        }}
+      ><ShellIcon /></BarIcon>
+      {#each additionalHamburgerMenu as menu}
+        <div class="mt-2"></div>
+        <BarIcon
+          onClick={() => {
+            reseter();
+            menu.callback();
+          }}>
+            <PluginDefinedIcon ico={menu} />
+          </BarIcon
+        >
+      {/each}
+      <div class="mt-2"></div>
+      <BarIcon
+        onClick={() => {
+          reseter();
+          openGrid();
+        }}><LayoutGridIcon /></BarIcon
+      >
+    </div>
+    {/if}
+  </div>
+  <button
+    class="flex h-8 min-h-8 w-14 min-w-14 cursor-pointer text-white mb-2 mt-2 items-center justify-center rounded-md bg-textcolor2 transition-colors hover:bg-blue-500"
+    onclick={() => {
+      menuMode = 1 - menuMode;
+    }}><ListIcon />
+  </button>
+  {/if}
 </div>
+{/if}
 <div
   class="setting-area h-full flex-col overflow-y-auto overflow-x-hidden bg-darkbg py-6 text-textcolor max-h-full"
   class:risu-sidebar={!$sideBarClosing}
@@ -598,7 +861,7 @@
     {#if $selectedCharID < 0 || $settingsOpen}
       <div>
         <h1 class="text-xl">Welcome to RisuAI!</h1>
-        <span class="text-xs text-textcolor2">Select a bot to start chating</span>
+        <span class="text-xs text-textcolor2">Select a bot to start chatting</span>
       </div>
     {:else if DBState.db.characters[$selectedCharID]?.chaId === '§playground'}
       <SideChatList bind:chara={ DBState.db.characters[$selectedCharID]} />
@@ -623,11 +886,11 @@
         <button onclick={() => {
           devTool = false
           botMakerMode.set(false)
-        }} class="flex-grow border-r border-r-selected rounded-bl-md" class:text-textcolor2={$botMakerMode || devTool}>{language.Chat}</button>
+        }} class="grow border-r border-r-selected rounded-bl-md" class:text-textcolor2={$botMakerMode || devTool}>{language.Chat}</button>
         <button onclick={() => {
           devTool = false
           botMakerMode.set(true)
-        }} class="flex-grow rounded-br-md" class:text-textcolor2={!$botMakerMode || devTool}>{language.character}</button>
+        }} class="grow rounded-br-md" class:text-textcolor2={!$botMakerMode || devTool}>{language.character}</button>
         {#if DBState.db.enableDevTools}
           <button onclick={() => {
             devTool = true
@@ -636,7 +899,9 @@
           </button>
         {/if}
       </div>
-      {#if devTool}
+      {#if QuickSettings.open}
+        <QuickSettingsGui />
+      {:else if devTool}
         <DevTool />
       {:else if $botMakerMode}
         <CharConfig />
@@ -648,12 +913,17 @@
 </div>
 
 {#if $DynamicGUI}
-    <div class="flex-grow h-full min-w-12" class:hidden={hidden} onclick={() => {
+    <div role="button" tabindex="0" class="grow h-full min-w-12" class:hidden={hidden} onclick={() => {
       if($sideBarClosing){
         return
       }
       $sideBarClosing = true;
     }}
+      onkeydown={(e)=>{
+        if(e.key === 'Enter'){
+            e.currentTarget.click()
+        }
+      }}
       class:sidebar-dark-animation={!$sideBarClosing}
       class:sidebar-dark-close-animation={$sideBarClosing}>
 

@@ -5,18 +5,20 @@
     import Button from "../UI/GUI/Button.svelte";
     import { getRequestLog } from "src/ts/globalApi.svelte";
     import { alertMd, alertWait } from "src/ts/alert";
-    import Arcodion from "../UI/Arcodion.svelte";
+    import Accordion from "../UI/Accordion.svelte";
     import { getCharToken, getChatToken } from "src/ts/tokenizer";
     import { tokenizePreset } from "src/ts/process/prompt";
     
     import { DBState } from 'src/ts/stores.svelte';
     import TextAreaInput from "../UI/GUI/TextAreaInput.svelte";
-    import { FolderUpIcon, PlusIcon, TrashIcon } from "lucide-svelte";
+    import { HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
     import { selectSingleFile } from "src/ts/util";
-    import { doingChat, previewFormated, sendChat } from "src/ts/process/index.svelte";
+    import { doingChat, previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
     import { applyChatTemplate, chatTemplates } from "src/ts/process/templates/chatTemplate";
     import OptionInput from "../UI/GUI/OptionInput.svelte";
+  import { loadLoreBookV3Prompt } from "src/ts/process/lorebook.svelte";
+  import { getModules } from "src/ts/process/modules";
 
     let previewMode = $state('chat')
     let previewJoin = $state('yes')
@@ -29,7 +31,8 @@
         }
         alertWait("Loading...")
         await sendChat(-1, {
-            preview: true
+            preview: previewJoin !== 'prompt',
+            previewPrompt: previewJoin === 'prompt'
         })
 
         let md = ''
@@ -39,6 +42,15 @@
             "system": "⚙️ System",
             "assistant": "✨ Assistant",
         }
+
+        if(previewJoin === 'prompt'){
+            md += '### Prompt\n'
+            md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
+            $doingChat = false
+            alertMd(md)
+            return
+        }
+
         let formated = safeStructuredClone(previewFormated)
 
         if(previewJoin === 'yes'){
@@ -79,6 +91,14 @@
                 md += `> ${modals.length} non-text content(s) included\n` 
             }
 
+            if(formated[i].thoughts && formated[i].thoughts.length > 0){
+                md += `> ${formated[i].thoughts.length} thought(s) included\n`
+            }
+
+            if(formated[i].cachePoint){
+                md += `> Cache point\n`
+            }
+
             md += '```\n' + formated[i].content.replaceAll('```', '\\`\\`\\`') + '\n```\n'
         }
         $doingChat = false
@@ -88,7 +108,7 @@
     let autopilot = $state([])
 </script>
 
-<Arcodion styled name={"Variables"}>
+<Accordion styled name={"Variables"}>
     <div class="rounded-md border border-darkborderc grid grid-cols-2 gap-2 p-2">
         {#if DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].scriptstate &&  Object.keys(DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].scriptstate).length > 0}
             {#each Object.keys(DBState.db.characters[$selectedCharID].chats[DBState.db.characters[$selectedCharID].chatPage].scriptstate) as key}
@@ -105,9 +125,9 @@
             <div class="p-2 text-center">No variables</div>
         {/if}
     </div>
-</Arcodion>
+</Accordion>
 
-<Arcodion styled name={"Tokens"}>
+<Accordion styled name={"Tokens"}>
     <div class="rounded-md border border-darkborderc grid grid-cols-2 gap-2 p-2">
         {#await getCharToken(DBState.db.characters[$selectedCharID])}
             <span>Character Persistant</span>
@@ -138,9 +158,9 @@
         {/if}
     </div>
     <span class="text-sm text-textcolor2">This is a estimate. The actual token count may be different.</span>
-</Arcodion>
+</Accordion>
 
-<Arcodion styled name={"Autopilot"}>
+<Accordion styled name={"Autopilot"}>
     <div class="flex flex-col p-2 border border-darkborderc rounded-md">
         {#each autopilot as text, i}
             <TextAreaInput bind:value={autopilot[i]} />
@@ -187,7 +207,7 @@
                 autopilot = file.split('\n')
             }
         }}>
-            <FolderUpIcon />
+            <HardDriveUploadIcon />
         </button>
     </div>
     <Button className="mt-2" onclick={async () => {
@@ -216,10 +236,10 @@
         }
         doingChat.set(false)
     }}>Run</Button>
-</Arcodion>
+</Accordion>
 
 
-<Arcodion styled name={"Preview Prompt"}>
+<Accordion styled name={"Preview Prompt"}>
     <span>Type</span>
     <SelectInput bind:value={previewMode}>
         <OptionInput value="chat">Chat</OptionInput>
@@ -242,9 +262,54 @@
     <SelectInput bind:value={previewJoin}>
         <OptionInput value="yes">With Join</OptionInput>
         <OptionInput value="no">Without Join</OptionInput>
+        <OptionInput value="prompt">As Request</OptionInput>
     </SelectInput>
     <Button className="mt-2" onclick={() => {preview()}}>Run</Button>
-</Arcodion>
+</Accordion>
+
+<Accordion styled name={"Preview Lorebook"}>
+    <Button className="mt-2" onclick={async () => {
+        const lorebookResult = await loadLoreBookV3Prompt()
+        const html = `
+        ${lorebookResult.actives.map((v) => {
+            return `## ${v.source}\n\n\`\`\`\n${v.prompt}\n\`\`\`\n`
+        }).join('\n')}
+        `.trim()
+        alertMd(html)
+    }}>Test Lore</Button>
+    <Button className="mt-2" onclick={async () => {
+        const lorebookResult = await loadLoreBookV3Prompt()
+        const html = `
+        <table>
+            <thead>
+                <tr>
+                    <th>Key</th>
+                    <th>Source</th>
+                </tr>
+            </thead>
+            <tbody>
+                ${lorebookResult.matchLog.map((v) => {
+                    return `<tr>
+                        <td><pre>${v.activated.trim()}</pre></td>
+                        <td><pre>${v.source.trim()}</pre></td>
+                    </tr>`
+                }).join('\n')}
+            </tbody>
+        </table>
+        `.trim()
+        alertMd(html)
+    }}>Match Sources</Button>
+</Accordion>
+
+<Button className="mt-2" onclick={() => {
+    const modules = getModules()
+    const html = `
+    ${modules.map((v) => {
+        return `## ${v.name}\n\n\`\`\`\n${v.description}\n\`\`\`\n`
+    }).join('\n')}
+    `.trim()
+    alertMd(html)
+}}>Preview Module</Button>
 
 <Button className="mt-2" onclick={() => {
     alertMd(getRequestLog())

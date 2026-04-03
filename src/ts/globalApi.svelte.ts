@@ -7,71 +7,68 @@ import {
     readDir,
     remove
 } from "@tauri-apps/plugin-fs"
-import { changeFullscreen, checkNullish, findCharacterbyId, sleep } from "./util"
+import { changeFullscreen, checkNullish, sleep } from "./util"
 import { convertFileSrc, invoke } from "@tauri-apps/api/core"
 import { v4 as uuidv4, v4 } from 'uuid';
 import { appDataDir, join } from "@tauri-apps/api/path";
 import { get } from "svelte/store";
-import {open} from '@tauri-apps/plugin-shell'
-import { setDatabase, type Database, defaultSdDataFunc, getDatabase } from "./storage/database.svelte";
+import { open } from '@tauri-apps/plugin-shell'
+import { setDatabase, type Database, defaultSdDataFunc, getDatabase, appVer, getCurrentCharacter } from "./storage/database.svelte";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { checkRisuUpdate } from "./update";
-import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState } from "./stores.svelte";
-import { loadPlugins } from "./plugins/plugins";
-import { alertConfirm, alertError, alertNormal, alertNormalWait, alertSelect, alertTOS, alertWait } from "./alert";
+import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, selIdState, ReloadGUIPointer, bodyIntercepterStore } from "./stores.svelte";
+import { loadPlugins } from "./plugins/plugins.svelte";
+import { alertConfirm, alertError, alertMd, alertNormal, alertNormalWait, alertSelect, alertTOS, waitAlert } from "./alert";
 import { checkDriverInit, syncDrive } from "./drive/drive";
-import { hasher } from "./parser.svelte";
+import { hasher } from "./parser/parser.svelte";
 import { characterURLImport, hubURL } from "./characterCards";
 import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from "./storage/defaultPrompts";
 import { loadRisuAccountData } from "./drive/accounter";
-import { decodeRisuSave, encodeRisuSave, encodeRisuSaveLegacy } from "./storage/risuSave";
+import { decodeRisuSave, encodeRisuSaveLegacy, RisuSaveEncoder, type toSaveType } from "./storage/risuSave";
 import { AutoStorage } from "./storage/autoStorage";
 import { updateAnimationSpeed } from "./gui/animation";
 import { updateColorScheme, updateTextThemeAndCSS } from "./gui/colorscheme";
-import { saveDbKei } from "./kei/backup";
-import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import * as CapFS from '@capacitor/filesystem'
+import { autoServerBackup, saveDbKei } from "./kei/backup";
 import { save } from "@tauri-apps/plugin-dialog";
 import { listen } from '@tauri-apps/api/event'
-import { registerPlugin } from '@capacitor/core';
 import { language } from "src/lang";
-import { startObserveDom } from "./observer";
+import { startObserveDom } from "./observer.svelte";
 import { updateGuisize } from "./gui/guisize";
-import { encodeCapKeySafe } from "./storage/mobileStorage";
 import { updateLorebooks } from "./characters";
 import { initMobileGesture } from "./hotkey";
 import { fetch as TauriHTTPFetch } from '@tauri-apps/plugin-http';
 import { moduleUpdate } from "./process/modules";
+import type { AccountStorage } from "./storage/accountStorage";
+import { makeColdData } from "./process/coldstorage.svelte";
+import { isTauri, isNodeServer } from "./platform";
+import { isLocalNetworkUrl } from "./network/localNetwork";
+import { decodeProxyJobWsChunk, formatProxyStreamErrorMessage, parseProxyJobWsEvent } from "./network/proxyJobWs";
+import { getNodeServerProxyAuth } from "./storage/nodeStorage";
 
-//@ts-ignore
-export const isTauri = !!window.__TAURI_INTERNALS__
-//@ts-ignore
-export const isNodeServer = !!globalThis.__NODE__
 export const forageStorage = new AutoStorage()
-export const googleBuild = false
-export const isMobile = navigator.userAgent.match(/(iPad)|(iPhone)|(iPod)|(android)|(webOS)/i)
 
 const appWindow = isTauri ? getCurrentWebviewWindow() : null
 
-interface fetchLog{
-    body:string
-    header:string
-    response:string
-    success:boolean,
-    date:string
-    url:string
-    responseType?:string
-    chatId?:string
+interface fetchLog {
+    body: string
+    header: string
+    response: string
+    success: boolean,
+    date: string
+    url: string
+    responseType?: string
+    chatId?: string
+    status?: number
 }
 
-let fetchLog:fetchLog[] = []
+let fetchLog: fetchLog[] = []
 
-export async function downloadFile(name:string, dat:Uint8Array|ArrayBuffer|string) {
-    if(typeof(dat) === 'string'){
+export async function downloadFile(name: string, dat: Uint8Array | ArrayBuffer | string) {
+    if (typeof (dat) === 'string') {
         dat = Buffer.from(dat, 'utf-8')
     }
     const data = new Uint8Array(dat)
-    const downloadURL = (data:string, fileName:string) => {
+    const downloadURL = (data: string, fileName: string) => {
         const a = document.createElement('a')
         a.href = data
         a.download = fileName
@@ -81,42 +78,32 @@ export async function downloadFile(name:string, dat:Uint8Array|ArrayBuffer|strin
         a.remove()
     }
 
-    if(isTauri){
-        await writeFile(name, data, {baseDir: BaseDirectory.Download})
+    if (isTauri) {
+        await writeFile(name, data, { baseDir: BaseDirectory.Download })
     }
-    else{
-        downloadURL(`data:png/image;base64,${Buffer.from(data).toString('base64')}`, name)
+    else {
+        const blob = new Blob([data], { type: 'application/octet-stream' })
+        const url = URL.createObjectURL(blob)
+
+        downloadURL(url, name)
+
+        setTimeout(() => {
+            URL.revokeObjectURL(url)
+        }, 10000)
+
+
     }
 }
 
-let fileCache:{
-    origin: string[], res:(Uint8Array|'loading'|'done')[]
+let fileCache: {
+    origin: string[], res: (Uint8Array | 'loading' | 'done')[]
 } = {
     origin: [],
     res: []
 }
 
-let pathCache:{[key:string]:string} = {}
-let checkedPaths:string[] = []
-
-/**
- * Checks if a file exists in the Capacitor filesystem.
- * 
- * @param {CapFS.GetUriOptions} getUriOptions - The options for getting the URI of the file.
- * @returns {Promise<boolean>} - A promise that resolves to true if the file exists, false otherwise.
- */
-async function checkCapFileExists(getUriOptions: CapFS.GetUriOptions): Promise<boolean> {
-    try {
-        await CapFS.Filesystem.stat(getUriOptions);
-        return true;
-    } catch (checkDirException) {
-        if (checkDirException.message === 'File does not exist') {
-            return false;
-        } else {
-            throw checkDirException;
-        }
-    }
-}
+let pathCache: { [key: string]: string } = {}
+let checkedPaths: string[] = []
 
 /**
  * Gets the source URL of a file.
@@ -124,97 +111,84 @@ async function checkCapFileExists(getUriOptions: CapFS.GetUriOptions): Promise<b
  * @param {string} loc - The location of the file.
  * @returns {Promise<string>} - A promise that resolves to the source URL of the file.
  */
-export async function getFileSrc(loc:string) {
-    if(isTauri){
-        if(loc.startsWith('assets')){
-            if(appDataDirPath === ''){
+export async function getFileSrc(loc: string) {
+    if (isTauri) {
+        if (loc.startsWith('assets')) {
+            if (appDataDirPath === '') {
                 appDataDirPath = await appDataDir();
             }
             const cached = pathCache[loc]
-            if(cached){
+            if (cached) {
                 return convertFileSrc(cached)
             }
-            else{
-                const joined = await join(appDataDirPath,loc)
+            else {
+                const joined = await join(appDataDirPath, loc)
                 pathCache[loc] = joined
                 return convertFileSrc(joined)
             }
         }
         return convertFileSrc(loc)
     }
-    if(forageStorage.isAccount && loc.startsWith('assets')){
+    if (forageStorage.isAccount && loc.startsWith('assets')) {
         return hubURL + `/rs/` + loc
     }
-    if(Capacitor.isNativePlatform()){
-        if(!await checkCapFileExists({
-            path: encodeCapKeySafe(loc),
-            directory: CapFS.Directory.External
-        })){
-            return ''
-        }
-        const uri = await CapFS.Filesystem.getUri({
-            path: encodeCapKeySafe(loc),
-            directory: CapFS.Directory.External
-        })
-        return Capacitor.convertFileSrc(uri.uri)
-    }
     try {
-        if(usingSw){
-            const encoded = Buffer.from(loc,'utf-8').toString('hex')
+        if (usingSw) {
+            const encoded = Buffer.from(loc, 'utf-8').toString('hex')
             let ind = fileCache.origin.indexOf(loc)
-            if(ind === -1){
-                ind = fileCache.origin.length 
+            if (ind === -1) {
+                ind = fileCache.origin.length
                 fileCache.origin.push(loc)
                 fileCache.res.push('loading')
                 try {
-                    const hasCache:boolean = (await (await fetch("/sw/check/" + encoded)).json()).able
-                    if(hasCache){
+                    const hasCache: boolean = (await (await fetch("/sw/check/" + encoded)).json()).able
+                    if (hasCache) {
                         fileCache.res[ind] = 'done'
                         return "/sw/img/" + encoded
                     }
-                    else{
-                        const f:Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
+                    else {
+                        const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
                         await fetch("/sw/register/" + encoded, {
                             method: "POST",
-                            body: f 
+                            body: f as any
                         })
                         fileCache.res[ind] = 'done'
                         await sleep(10)
                     }
-                    return "/sw/img/" + encoded   
+                    return "/sw/img/" + encoded
                 } catch (error) {
 
                 }
             }
-            else{
+            else {
                 const f = fileCache.res[ind]
-                if(f === 'loading'){
-                    while(fileCache.res[ind] === 'loading'){
+                if (f === 'loading') {
+                    while (fileCache.res[ind] === 'loading') {
                         await sleep(10)
                     }
                 }
                 return "/sw/img/" + encoded
             }
         }
-        else{
+        else {
             let ind = fileCache.origin.indexOf(loc)
-            if(ind === -1){
-                ind = fileCache.origin.length 
+            if (ind === -1) {
+                ind = fileCache.origin.length
                 fileCache.origin.push(loc)
                 fileCache.res.push('loading')
-                const f:Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
+                const f: Uint8Array = await forageStorage.getItem(loc) as unknown as Uint8Array
                 fileCache.res[ind] = f
-                return `data:image/png;base64,${Buffer.from(f).toString('base64')}`  
+                return `data:image/png;base64,${Buffer.from(f).toString('base64')}`
             }
-            else{
+            else {
                 const f = fileCache.res[ind]
-                if(f === 'loading'){
-                    while(fileCache.res[ind] === 'loading'){
+                if (f === 'loading') {
+                    while (fileCache.res[ind] === 'loading') {
                         await sleep(10)
                     }
-                    return `data:image/png;base64,${Buffer.from(fileCache.res[ind]).toString('base64')}`  
+                    return `data:image/png;base64,${Buffer.from(fileCache.res[ind]).toString('base64')}`
                 }
-                return `data:image/png;base64,${Buffer.from(f).toString('base64')}`  
+                return `data:image/png;base64,${Buffer.from(f).toString('base64')}`
             }
         }
     } catch (error) {
@@ -231,17 +205,17 @@ let appDataDirPath = ''
  * @param {string} data - The path to the image file.
  * @returns {Promise<Uint8Array>} - A promise that resolves to the data of the image file.
  */
-export async function readImage(data:string) {
-    if(isTauri){
-        if(data.startsWith('assets')){
-            if(appDataDirPath === ''){
+export async function readImage(data: string) {
+    if (isTauri) {
+        if (data.startsWith('assets')) {
+            if (appDataDirPath === '') {
                 appDataDirPath = await appDataDir();
             }
-            return await readFile(await join(appDataDirPath,data))
+            return await readFile(await join(appDataDirPath, data))
         }
         return await readFile(data)
     }
-    else{
+    else {
         return (await forageStorage.getItem(data) as unknown as Uint8Array)
     }
 }
@@ -254,32 +228,32 @@ export async function readImage(data:string) {
  * @param {string} [fileName=''] - The name of the asset file.
  * @returns {Promise<string>} - A promise that resolves to the path of the saved asset file.
  */
-export async function saveAsset(data:Uint8Array, customId:string = '', fileName:string = ''){
+export async function saveAsset(data: Uint8Array, customId: string = '', fileName: string = '') {
     let id = ''
-    if(customId !== ''){
+    if (customId !== '') {
         id = customId
     }
-    else{
+    else {
         try {
             id = await hasher(data)
         } catch (error) {
             id = uuidv4()
         }
     }
-    let fileExtension:string = 'png'
-    if(fileName && fileName.split('.').length > 0){
+    let fileExtension: string = 'png'
+    if (fileName && fileName.split('.').length > 0) {
         fileExtension = fileName.split('.').pop()
     }
-    if(isTauri){
+    if (isTauri) {
         await writeFile(`assets/${id}.${fileExtension}`, data, {
             baseDir: BaseDirectory.AppData
         });
         return `assets/${id}.${fileExtension}`
     }
-    else{
+    else {
         let form = `assets/${id}.${fileExtension}`
         const replacer = await forageStorage.setItem(form, data)
-        if(replacer){
+        if (replacer) {
             return replacer
         }
         return form
@@ -292,114 +266,221 @@ export async function saveAsset(data:Uint8Array, customId:string = '', fileName:
  * @param {string} id - The ID of the asset file to load.
  * @returns {Promise<Uint8Array>} - A promise that resolves to the data of the loaded asset file.
  */
-export async function loadAsset(id:string){
-    if(isTauri){
-        return await readFile(id,{baseDir: BaseDirectory.AppData})
+export async function loadAsset(id: string) {
+    if (isTauri) {
+        return await readFile(id, { baseDir: BaseDirectory.AppData })
     }
-    else{
+    else {
         return await forageStorage.getItem(id) as unknown as Uint8Array
     }
 }
 
 let lastSave = ''
+export let saving = $state({
+    state: false
+})
 
 /**
  * Saves the current state of the database.
  * 
  * @returns {Promise<void>} - A promise that resolves when the database has been saved.
  */
-export async function saveDb(){
-    let changed = true
+export let requiresFullEncoderReload = $state({
+    state: false
+})
+export async function saveDb() {
+    let changed = false
     syncDrive()
     let gotChannel = false
     const sessionID = v4()
-    let channel:BroadcastChannel
-    if(window.BroadcastChannel){
+    let channel: BroadcastChannel
+    if (window.BroadcastChannel) {
         channel = new BroadcastChannel('risu-db')
     }
-    if(channel){
-        channel.onmessage = async (ev) => {
-            if(ev.data === sessionID){
+    if (channel) {
+        channel.onmessage = (ev) => {
+            if (ev.data === sessionID) {
                 return
             }
-            if(!gotChannel){
+            if (!gotChannel) {
                 gotChannel = true
-                alertWait(language.activeTabChange)
-                location.reload()
+                alertNormalWait(language.activeTabChange).then(() => {
+                    location.reload()
+                })
             }
         }
     }
+
+    const changeTracker: toSaveType = {
+        character: [],
+        chat: [],
+        botPreset: false,
+        modules: false,
+        loadouts: false,
+        plugins: false,
+        pluginCustomStorage: false
+    }
+
+    let encoder = new RisuSaveEncoder()
+    await encoder.init(getDatabase(), {
+        compression: forageStorage.isAccount
+    })
+
+    $effect.root(() => {
+
+        let selIdState = $state(0)
+
+        const debounceTime = 500; // 500 milliseconds
+        let saveTimeout: ReturnType<typeof setTimeout> | null = null;
+
+        selectedCharID.subscribe((v) => {
+            selIdState = v
+        })
+
+        function saveTimeoutExecute() {
+            if (saveTimeout) {
+                clearTimeout(saveTimeout);
+            }
+            saveTimeout = setTimeout(() => {
+                changed = true;
+            }, debounceTime);
+        }
+
+        $effect(() => {
+            DBState.db.botPresetsId
+            DBState.db.botPresets.length
+            changeTracker.botPreset = true
+            saveTimeoutExecute()
+        })
+        $effect(() => {
+            $state.snapshot(DBState.db.modules)
+            changeTracker.modules = true
+            saveTimeoutExecute()
+        })
+        $effect(() => {
+            $state.snapshot(DBState.db.loadouts)
+            changeTracker.loadouts = true
+            saveTimeoutExecute()
+        })
+        $effect(() => {
+            $state.snapshot(DBState.db.plugins)
+            changeTracker.plugins = true
+            saveTimeoutExecute()
+        })
+        $effect(() => {
+            $state.snapshot(DBState.db.pluginCustomStorage)
+            changeTracker.pluginCustomStorage = true
+            saveTimeoutExecute()
+        })
+        $effect(() => {
+            for (const key in DBState.db) {
+                if (
+                    key !== 'characters' && key !== 'botPresets' && key !== 'modules' &&
+                    key !== 'loadouts' && key !== 'plugins' && key !== 'pluginCustomStorage'
+                ) {
+                    $state.snapshot(DBState.db[key])
+                }
+            }
+            if (DBState?.db?.characters?.[selIdState]) {
+                for (const key in DBState.db.characters[selIdState]) {
+                    if (key !== 'chats') {
+                        $state.snapshot(DBState.db.characters[selIdState][key])
+                    }
+                }
+                $state.snapshot(DBState.db.characters[selIdState].chats)
+                if (changeTracker.character[0] !== DBState.db.characters[selIdState]?.chaId) {
+                    changeTracker.character.unshift(DBState.db.characters[selIdState]?.chaId)
+                }
+                if (
+                    changeTracker.chat[0]?.[0] !== DBState.db.characters[selIdState]?.chaId ||
+                    changeTracker.chat[0]?.[1] !== DBState.db.characters[selIdState]?.chats[DBState.db.characters[selIdState]?.chatPage].id
+                ) {
+                    changeTracker.chat.unshift([DBState.db.characters[selIdState]?.chaId, DBState.db.characters[selIdState]?.chats[DBState.db.characters[selIdState]?.chatPage].id])
+                }
+            }
+            saveTimeoutExecute()
+        })
+    })
 
     let savetrys = 0
     let lastDbData = new Uint8Array(0)
     await sleep(1000)
-    while(true){
+    while (true) {
+        if (!changed) {
+            await sleep(500)
+            continue
+        }
+
+        saving.state = true
+        changed = false
         try {
-            if(gotChannel){
+
+            if (requiresFullEncoderReload.state) {
+                encoder = new RisuSaveEncoder()
+                await encoder.init(getDatabase(), {
+                    compression: forageStorage.isAccount,
+                    skipRemoteSavingOnCharacters: false
+                })
+                requiresFullEncoderReload.state = false
+            }
+
+            let toSave = safeStructuredClone(changeTracker)
+            changeTracker.character = changeTracker.character.length === 0 ? [] : [changeTracker.character[0]]
+            changeTracker.chat = changeTracker.chat.length === 0 ? [] : [changeTracker.chat[0]]
+            changeTracker.botPreset = false
+            changeTracker.modules = false
+            if (gotChannel) {
                 //Data is saved in other tab
                 await sleep(1000)
                 continue
             }
-            if(channel){
+            if (channel) {
                 channel.postMessage(sessionID)
             }
             let db = getDatabase()
-            if(!db.characters){
+            if (!db.characters) {
                 await sleep(1000)
                 continue
             }
-            if(isTauri){
-                const dbData = encodeRisuSaveLegacy(db)
-                await writeFile('database/database.bin', dbData, {baseDir: BaseDirectory.AppData});
-                await writeFile(`database/dbbackup-${(Date.now()/100).toFixed()}.bin`, dbData, {baseDir: BaseDirectory.AppData});
+
+            await encoder.set(db, toSave)
+            const encoded = encoder.encode()
+            if (!encoded) {
+                await sleep(1000)
+                continue
             }
-            else{
-                if(!forageStorage.isAccount){
-                    const dbData = encodeRisuSaveLegacy(db)
-                    await forageStorage.setItem('database/database.bin', dbData)
-                    await forageStorage.setItem(`database/dbbackup-${(Date.now()/100).toFixed()}.bin`, dbData)
+            const dbData = new Uint8Array(encoded)
+            if (isTauri) {
+                await writeFile('database/database.bin', dbData, { baseDir: BaseDirectory.AppData });
+                await writeFile(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData, { baseDir: BaseDirectory.AppData });
+            }
+            else {
+
+                await forageStorage.setItem('database/database.bin', dbData)
+                if (!forageStorage.isAccount) {
+                    await forageStorage.setItem(`database/dbbackup-${(Date.now() / 100).toFixed()}.bin`, dbData)
                 }
-                if(forageStorage.isAccount){
-                    const dbData = await encodeRisuSave(db)
-                    
-                    if(lastDbData.length === dbData.length){
-                        let same = true
-                        for(let i = 20; i < dbData.length; i++){
-                            if(dbData[i] !== lastDbData[i]){
-                                same = false
-                                break
-                            }
-                        }   
-
-                        if(same){
-                            await sleep(500)
-                            continue
-                        }
-                    }
-
-                    lastDbData = dbData
-                    const z:Database = await decodeRisuSave(dbData)
-                    if(z.formatversion){
-                        await forageStorage.setItem('database/database.bin', dbData)
-                    }
+                if (forageStorage.isAccount) {
+                    await sleep(3000)
                 }
             }
-            if(!forageStorage.isAccount){
+            if (!forageStorage.isAccount) {
                 await getDbBackups()
             }
             savetrys = 0
-            
             await saveDbKei()
             await sleep(500)
         } catch (error) {
             savetrys += 1
-            if(savetrys > 4){
-                await alertConfirm(`DBSaveError: ${error.message ?? error}. report to the developer.`)
+            if (savetrys > 4) {
+                alertError(error)
             }
-            else{
+            else {
                 console.error(error)
             }
         }
+
+        saving.state = false
     }
 }
 
@@ -408,39 +489,37 @@ export async function saveDb(){
  * 
  * @returns {Promise<number[]>} - A promise that resolves to an array of backup timestamps.
  */
-async function getDbBackups() {
+export async function getDbBackups() {
     let db = getDatabase()
-    if(db?.account?.useSync){
+    if (db?.account?.useSync && !isTauri && !isNodeServer) {
         return []
     }
-    if(isTauri){
-        const keys = await readDir('database', {baseDir: BaseDirectory.AppData})
-        let backups:number[] = []
-        for(const key of keys){
-            if(key.name.startsWith("dbbackup-")){
+    if (isTauri) {
+        const keys = await readDir('database', { baseDir: BaseDirectory.AppData })
+        let backups: number[] = []
+        for (const key of keys) {
+            if (key.name.startsWith("dbbackup-")) {
                 let da = key.name.substring(9)
-                da = da.substring(0,da.length-4)
+                da = da.substring(0, da.length - 4)
                 backups.push(parseInt(da))
             }
         }
         backups.sort((a, b) => b - a)
-        while(backups.length > 20){
+        while (backups.length > 20) {
             const last = backups.pop()
-            await remove(`database/dbbackup-${last}.bin`,{baseDir: BaseDirectory.AppData})
+            await remove(`database/dbbackup-${last}.bin`, { baseDir: BaseDirectory.AppData })
         }
         return backups
     }
-    else{
+    else {
         const keys = await forageStorage.keys()
-        let backups:number[] = []
-        for(const key of keys){
-            if(key.startsWith("database/dbbackup-")){
-                let da = key.substring(18)
-                da = da.substring(0,da.length-4)
-                backups.push(parseInt(da))
-            }
-        }
-        while(backups.length > 20){
+
+        const backups = keys
+            .filter(key => key.startsWith('database/dbbackup-'))
+            .map(key => parseInt(key.slice(18, -4)))
+            .sort((a, b) => b - a);
+
+        while (backups.length > 20) {
             const last = backups.pop()
             await forageStorage.removeItem(`database/dbbackup-${last}.bin`)
         }
@@ -450,174 +529,8 @@ async function getDbBackups() {
 
 let usingSw = false
 
-/**
- * Loads the application data.
- * 
- * @returns {Promise<void>} - A promise that resolves when the data has been loaded.
- */
-export async function loadData() {
-    const loaded = get(loadedStore)
-    if(!loaded){
-        try {
-            if(isTauri){
-                appWindow.maximize()
-                if(!await exists('', {baseDir: BaseDirectory.AppData})){
-                    await mkdir('', {baseDir: BaseDirectory.AppData})
-                }
-                if(!await exists('database', {baseDir: BaseDirectory.AppData})){
-                    await mkdir('database', {baseDir: BaseDirectory.AppData})
-                }
-                if(!await exists('assets', {baseDir: BaseDirectory.AppData})){
-                    await mkdir('assets', {baseDir: BaseDirectory.AppData})
-                }
-                if(!await exists('database/database.bin', {baseDir: BaseDirectory.AppData})){
-                    await writeFile('database/database.bin', encodeRisuSaveLegacy({}), {baseDir: BaseDirectory.AppData});
-                }
-                try {
-                    const decoded = await decodeRisuSave(await readFile('database/database.bin',{baseDir: BaseDirectory.AppData}))
-                    setDatabase(decoded)
-                } catch (error) {
-                    const backups = await getDbBackups()
-                    let backupLoaded = false
-                    for(const backup of backups){
-                        try {
-                            const backupData = await readFile(`database/dbbackup-${backup}.bin`,{baseDir: BaseDirectory.AppData})
-                            setDatabase(
-                                await decodeRisuSave(backupData)
-                            )
-                            backupLoaded = true
-                        } catch (error) {
-                            console.error(error)
-                        }
-                    }
-                    if(!backupLoaded){
-                        throw "Your save file is corrupted"
-                    }
-                }
-                await checkRisuUpdate()
-                await changeFullscreen()
-    
-            }
-            else{
-                let gotStorage:Uint8Array = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
-                if(checkNullish(gotStorage)){
-                    gotStorage = encodeRisuSaveLegacy({})
-                    await forageStorage.setItem('database/database.bin', gotStorage)
-                }
-                try {
-                    const decoded = await decodeRisuSave(gotStorage)
-                    console.log(decoded)
-                    setDatabase(decoded)
-                } catch (error) {
-                    console.error(error)
-                    const backups = await getDbBackups()
-                    let backupLoaded = false
-                    for(const backup of backups){
-                        try {
-                            const backupData:Uint8Array = await forageStorage.getItem(`database/dbbackup-${backup}.bin`) as unknown as Uint8Array
-                            setDatabase(
-                                await decodeRisuSave(backupData)
-                            )
-                            backupLoaded = true
-                        } catch (error) {}
-                    }
-                    if(!backupLoaded){
-                        throw "Your save file is corrupted"
-                    }
-                }
-                if(await forageStorage.checkAccountSync()){
-                    let gotStorage:Uint8Array = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
-                    if(checkNullish(gotStorage)){
-                        gotStorage = encodeRisuSaveLegacy({})
-                        await forageStorage.setItem('database/database.bin', gotStorage)
-                    }
-                    try {
-                        setDatabase(
-                            await decodeRisuSave(gotStorage)
-                        )
-                    } catch (error) {
-                        const backups = await getDbBackups()
-                        let backupLoaded = false
-                        for(const backup of backups){
-                            try {
-                                const backupData:Uint8Array = await forageStorage.getItem(`database/dbbackup-${backup}.bin`) as unknown as Uint8Array
-                                setDatabase(
-                                    await decodeRisuSave(backupData)
-                                )
-                                backupLoaded = true
-                            } catch (error) {}
-                        }
-                        if(!backupLoaded){
-                            throw "Your save file is corrupted"
-                        }
-                    }
-                }
-                const isDriverMode = await checkDriverInit()
-                if(isDriverMode){
-                    return
-                }
-                if(navigator.serviceWorker && (!Capacitor.isNativePlatform())){
-                    usingSw = true
-                    await registerSw()
-                }
-                else{
-                    usingSw = false
-                }
-                if(getDatabase().didFirstSetup){
-                    characterURLImport()
-                }
-            }
-            try {
-                await pargeChunks()
-            } catch (error) {}
-            try {
-                await loadPlugins()            
-            } catch (error) {}
-            if(getDatabase().account){
-                try {
-                    await loadRisuAccountData()                    
-                } catch (error) {}
-            }
-            try {
-                //@ts-ignore
-                const isInStandaloneMode = (window.matchMedia('(display-mode: standalone)').matches) || (window.navigator.standalone) || document.referrer.includes('android-app://');              
-                if(isInStandaloneMode){
-                    await navigator.storage.persist()
-                }
-            } catch (error) {
-                
-            }
-            await checkNewFormat()
-            const db = getDatabase();
-            updateColorScheme()
-            updateTextThemeAndCSS()
-            updateAnimationSpeed()
-            updateHeightMode()
-            updateErrorHandling()
-            updateGuisize()
-            if(db.botSettingAtStart){
-                botMakerMode.set(true)
-            }
-            if((db.betaMobileGUI && window.innerWidth <= 800) || import.meta.env.VITE_RISU_LITE === 'TRUE'){
-                initMobileGesture()
-                MobileGUI.set(true)
-            }
-            loadedStore.set(true)
-            selectedCharID.set(-1)
-            startObserveDom()
-            saveDb()
-            moduleUpdate()
-            if(import.meta.env.VITE_RISU_TOS === 'TRUE'){
-                alertTOS().then((a) => {
-                    if(a === false){
-                        location.reload()
-                    }
-                })
-            }
-        } catch (error) {
-            alertError(`${error}`)
-        }
-    }
+export function setUsingSw(value: boolean) {
+    usingSw = value
 }
 
 /**
@@ -626,32 +539,56 @@ export async function loadData() {
  * @param {string} id - The chat ID to search for in the fetch log.
  * @returns {fetchLog | null} - The fetch log entry if found, otherwise null.
  */
-export async function getFetchData(id: string) {
-  for (const log of fetchLog) {
-    if (log.chatId === id) {
-      return log;
+export function getFetchData(id: string) {
+    for (const log of fetchLog) {
+        if (log.chatId === id) {
+            return log;
+        }
     }
-  }
-  return null;
-}
-
-/**
- * Updates the error handling by removing the default handler and adding custom handlers for errors and unhandled promise rejections.
- */
-function updateErrorHandling() {
-  const errorHandler = (event: ErrorEvent) => {
-    console.error(event.error);
-    alertError(event.error);
-  };
-  const rejectHandler = (event: PromiseRejectionEvent) => {
-    console.error(event.reason);
-    alertError(event.reason);
-  };
-  window.addEventListener('error', errorHandler);
-  window.addEventListener('unhandledrejection', rejectHandler);
+    return null;
 }
 
 const knownHostes = ["localhost", "127.0.0.1", "0.0.0.0"];
+const webLocalNetworkBlockedMessage = "웹에서는 사설망 직접 호출 불가. Tauri 또는 LAN Node self-host 사용";
+const defaultProxyJobHeartbeatSec = 15;
+
+function getProxy2Url() {
+    return !isTauri && !isNodeServer ? `${hubURL}/proxy2` : `/proxy2`;
+}
+
+function getProxyStreamJobBaseUrl() {
+    return isNodeServer ? '' : `${hubURL}`;
+}
+
+function buildTimeoutSignal(originalSignal?: AbortSignal, timeoutMs?: number) {
+    if (!timeoutMs || timeoutMs <= 0) {
+        return {
+            signal: originalSignal,
+            cleanup: () => { /* no-op */ }
+        };
+    }
+
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    if (originalSignal) {
+        if (originalSignal.aborted) {
+            controller.abort();
+        }
+        else {
+            originalSignal.addEventListener('abort', onAbort, { once: true });
+        }
+    }
+
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    return {
+        signal: controller.signal,
+        cleanup: () => {
+            clearTimeout(timeoutId);
+            originalSignal?.removeEventListener('abort', onAbort);
+        }
+    };
+}
 
 /**
  * Interface representing the arguments for the global fetch function.
@@ -666,16 +603,19 @@ const knownHostes = ["localhost", "127.0.0.1", "0.0.0.0"];
  * @property {boolean} [useRisuToken] - Whether to use the Risu token.
  * @property {string} [chatId] - The chat ID associated with the request.
  */
-interface GlobalFetchArgs {
-  plainFetchForce?: boolean;
-  plainFetchDeforce?: boolean;
-  body?: any;
-  headers?: { [key: string]: string };
-  rawResponse?: boolean;
-  method?: 'POST' | 'GET';
-  abortSignal?: AbortSignal;
-  useRisuToken?: boolean;
-  chatId?: string;
+export interface GlobalFetchArgs {
+    plainFetchForce?: boolean;
+    plainFetchDeforce?: boolean;
+    body?: any;
+    headers?: { [key: string]: string };
+    rawResponse?: boolean;
+    method?: 'POST' | 'GET';
+    abortSignal?: AbortSignal;
+    useRisuToken?: boolean;
+    chatId?: string;
+    interceptor?: string;
+    requestTimeoutMs?: number;
+    networkRoute?: 'auto' | 'local_network';
 }
 
 /**
@@ -687,9 +627,10 @@ interface GlobalFetchArgs {
  * @property {{ [key: string]: string }} headers - The headers returned from the request.
  */
 interface GlobalFetchResult {
-  ok: boolean;
-  data: any;
-  headers: { [key: string]: string };
+    ok: boolean;
+    data: any;
+    headers: { [key: string]: string };
+    status: number;
 }
 
 /**
@@ -706,25 +647,27 @@ interface GlobalFetchResult {
  * @returns {number} - The index of the added fetch log entry.
  */
 export function addFetchLog(arg: {
-  body: any,
-  headers?: { [key: string]: string },
-  response: any,
-  success: boolean,
-  url: string,
-  resType?: string,
-  chatId?: string
+    body: any,
+    headers?: { [key: string]: string },
+    response: any,
+    success: boolean,
+    url: string,
+    resType?: string,
+    chatId?: string,
+    status?: number
 }): number {
-  fetchLog.unshift({
-    body: typeof (arg.body) === 'string' ? arg.body : JSON.stringify(arg.body, null, 2),
-    header: JSON.stringify(arg.headers ?? {}, null, 2),
-    response: typeof (arg.response) === 'string' ? arg.response : JSON.stringify(arg.response, null, 2),
-    responseType: arg.resType ?? 'json',
-    success: arg.success,
-    date: (new Date()).toLocaleTimeString(),
-    url: arg.url,
-    chatId: arg.chatId
-  });
-  return fetchLog.length - 1;
+    fetchLog.unshift({
+        body: typeof (arg.body) === 'string' ? arg.body : JSON.stringify(arg.body, null, 2),
+        header: JSON.stringify(arg.headers ?? {}, null, 2),
+        response: typeof (arg.response) === 'string' ? arg.response : JSON.stringify(arg.response, null, 2),
+        responseType: arg.resType ?? 'json',
+        success: arg.success,
+        date: (new Date()).toLocaleTimeString(),
+        url: arg.url,
+        chatId: arg.chatId,
+        status: arg.status
+    });
+    return 0;
 }
 
 /**
@@ -735,36 +678,64 @@ export function addFetchLog(arg: {
  * @returns {Promise<GlobalFetchResult>} - The result of the fetch request.
  */
 export async function globalFetch(url: string, arg: GlobalFetchArgs = {}): Promise<GlobalFetchResult> {
-  try {
-    const db = getDatabase();
-    const method = arg.method ?? "POST";
-    db.requestmet = "normal";
+    try {
+        const db = getDatabase();
+        if (arg.abortSignal?.aborted) { return { ok: false, data: 'aborted', headers: {}, status: 400 }; }
 
-    if (arg.abortSignal?.aborted) { return { ok: false, data: 'aborted', headers: {} }; }
+        const urlHost = new URL(url).hostname
+        const useLocalNetworkRoute = arg.networkRoute === 'local_network' && isLocalNetworkUrl(url)
+        const forcePlainFetch = ((knownHostes.includes(urlHost) && !isTauri) || db.usePlainFetch || arg.plainFetchForce) && !arg.plainFetchDeforce && !useLocalNetworkRoute
 
-    const urlHost = new URL(url).hostname
-    const forcePlainFetch = ((knownHostes.includes(urlHost) && !isTauri) || db.usePlainFetch || arg.plainFetchForce) && !arg.plainFetchDeforce
+        if (useLocalNetworkRoute && !isTauri && !isNodeServer) {
+            return { ok: false, headers: {}, status: 400, data: webLocalNetworkBlockedMessage };
+        }
 
-    if (knownHostes.includes(urlHost) && !isTauri && !isNodeServer) {
-      return { ok: false, headers: {}, data: 'You are trying local request on web version. This is not allowed due to browser security policy. Use the desktop version instead, or use a tunneling service like ngrok and set the CORS to allow all.' };
+        if (knownHostes.includes(urlHost) && !isTauri && !isNodeServer) {
+            return { ok: false, headers: {}, status: 400, data: 'You are trying local request on web version. This is not allowed due to browser security policy. Use the desktop version instead, or use a tunneling service like ngrok and set the CORS to allow all.' };
+        }
+
+        if(arg.interceptor){
+            for (const interceptor of bodyIntercepterStore) {
+                try {
+                    arg.body = await interceptor.callback(arg.body, arg.interceptor) || arg.body
+                }
+                catch (e) {
+                    console.error(e)
+                }
+            }
+        }
+
+        const timeoutSignal = buildTimeoutSignal(arg.abortSignal, arg.requestTimeoutMs)
+        const requestArg = timeoutSignal.signal === arg.abortSignal
+            ? arg
+            : { ...arg, abortSignal: timeoutSignal.signal }
+
+        try {
+            if (useLocalNetworkRoute) {
+                if (isTauri) {
+                    return await fetchWithTauri(url, requestArg);
+                }
+                return await fetchWithProxy(url, requestArg);
+            }
+            if (forcePlainFetch) {
+                return await fetchWithPlainFetch(url, requestArg);
+            }
+            //userScriptFetch is provided by userscript
+            if (window.userScriptFetch) {
+                return await fetchWithUSFetch(url, requestArg);
+            }
+            if (isTauri) {
+                return await fetchWithTauri(url, requestArg);
+            }
+            return await fetchWithProxy(url, requestArg);
+        } finally {
+            timeoutSignal.cleanup();
+        }
+
+    } catch (error) {
+        console.error(error);
+        return { ok: false, data: `${error}`, headers: {}, status: 400 };
     }
-
-    // Simplify the globalFetch function: Detach built-in functions
-    if (forcePlainFetch) {
-      return await fetchWithPlainFetch(url, arg);
-    }
-    if (isTauri) {
-      return await fetchWithTauri(url, arg);
-    }
-    if (Capacitor.isNativePlatform()) {
-      return await fetchWithCapacitor(url, arg);
-    }
-    return await fetchWithProxy(url, arg);
-
-  } catch (error) {
-    console.error(error);
-    return { ok: false, data: `${error}`, headers: {} };
-  }
 }
 
 /**
@@ -775,8 +746,8 @@ export async function globalFetch(url: string, arg: GlobalFetchArgs = {}): Promi
  * @param {string} url - The URL of the fetch request.
  * @param {GlobalFetchArgs} arg - The arguments for the fetch request.
  */
-function addFetchLogInGlobalFetch(response:any, success:boolean, url:string, arg:GlobalFetchArgs){
-    try{
+function addFetchLogInGlobalFetch(response: any, success: boolean, url: string, arg: GlobalFetchArgs, status?: number) {
+    try {
         fetchLog.unshift({
             body: JSON.stringify(arg.body, null, 2),
             header: JSON.stringify(arg.headers ?? {}, null, 2),
@@ -784,10 +755,11 @@ function addFetchLogInGlobalFetch(response:any, success:boolean, url:string, arg
             success: success,
             date: (new Date()).toLocaleTimeString(),
             url: url,
-            chatId: arg.chatId
+            chatId: arg.chatId,
+            status: status
         })
     }
-    catch{
+    catch {
         fetchLog.unshift({
             body: JSON.stringify(arg.body, null, 2),
             header: JSON.stringify(arg.headers ?? {}, null, 2),
@@ -795,11 +767,12 @@ function addFetchLogInGlobalFetch(response:any, success:boolean, url:string, arg
             success: success,
             date: (new Date()).toLocaleTimeString(),
             url: url,
-            chatId: arg.chatId
+            chatId: arg.chatId,
+            status: status
         })
     }
 
-    if(fetchLog.length > 20){
+    if (fetchLog.length > 20) {
         fetchLog.pop()
     }
 }
@@ -812,16 +785,36 @@ function addFetchLogInGlobalFetch(response:any, success:boolean, url:string, arg
  * @returns {Promise<GlobalFetchResult>} - The result of the fetch request.
  */
 async function fetchWithPlainFetch(url: string, arg: GlobalFetchArgs): Promise<GlobalFetchResult> {
-  try {
-    const headers = { 'Content-Type': 'application/json', ...arg.headers };
-    const response = await fetch(new URL(url), { body: JSON.stringify(arg.body), headers, method: arg.method ?? "POST", signal: arg.abortSignal });
-    const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
-    const ok = response.ok && response.status >= 200 && response.status < 300;
-    addFetchLogInGlobalFetch(data, ok, url, arg);
-    return { ok, data, headers: Object.fromEntries(response.headers) };
-  } catch (error) {
-    return { ok: false, data: `${error}`, headers: {} };
-  }
+    try {
+        const headers = { 'Content-Type': 'application/json', ...arg.headers };
+        const response = await fetch(new URL(url), { body: JSON.stringify(arg.body), headers, method: arg.method ?? "POST", signal: arg.abortSignal });
+        const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
+        const ok = response.ok && response.status >= 200 && response.status < 300;
+        addFetchLogInGlobalFetch(data, ok, url, arg, response.status);
+        return { ok, data, headers: Object.fromEntries(response.headers), status: response.status };
+    } catch (error) {
+        return { ok: false, data: `${error}`, headers: {}, status: 400 };
+    }
+}
+
+/**
+ * Performs a fetch request using userscript provided fetch.
+ * 
+ * @param {string} url - The URL to fetch.
+ * @param {GlobalFetchArgs} arg - The arguments for the fetch request.
+ * @returns {Promise<GlobalFetchResult>} - The result of the fetch request.
+ */
+async function fetchWithUSFetch(url: string, arg: GlobalFetchArgs): Promise<GlobalFetchResult> {
+    try {
+        const headers = { 'Content-Type': 'application/json', ...arg.headers };
+        const response = await userScriptFetch(url, { body: JSON.stringify(arg.body), headers, method: arg.method ?? "POST", signal: arg.abortSignal });
+        const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
+        const ok = response.ok && response.status >= 200 && response.status < 300;
+        addFetchLogInGlobalFetch(data, ok, url, arg, response.status);
+        return { ok, data, headers: Object.fromEntries(response.headers), status: response.status };
+    } catch (error) {
+        return { ok: false, data: `${error}`, headers: {}, status: 400 };
+    }
 }
 
 /**
@@ -837,27 +830,11 @@ async function fetchWithTauri(url: string, arg: GlobalFetchArgs): Promise<Global
         const response = await TauriHTTPFetch(new URL(url), { body: JSON.stringify(arg.body), headers, method: arg.method ?? "POST", signal: arg.abortSignal });
         const data = arg.rawResponse ? new Uint8Array(await response.arrayBuffer()) : await response.json();
         const ok = response.status >= 200 && response.status < 300;
-        addFetchLogInGlobalFetch(data, ok, url, arg);
-        return { ok, data, headers: Object.fromEntries(response.headers) };
+        addFetchLogInGlobalFetch(data, ok, url, arg, response.status);
+        return { ok, data, headers: Object.fromEntries(response.headers), status: response.status };
     } catch (error) {
-        
+
     }
-}
-
-// Decoupled globalFetch built-in function
-async function fetchWithCapacitor(url: string, arg: GlobalFetchArgs): Promise<GlobalFetchResult> {
-  const { body, headers = {}, rawResponse } = arg;
-  headers["Content-Type"] = body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json";
-
-  const res = await CapacitorHttp.request({ url, method: arg.method ?? "POST", headers, data: body, responseType: rawResponse ? "arraybuffer" : "json" });
-
-  addFetchLogInGlobalFetch(rawResponse ? "Uint8Array Response" : res.data, true, url, arg);
-
-  return {
-    ok: true,
-    data: rawResponse ? new Uint8Array(res.data as ArrayBuffer) : res.data,
-    headers: res.headers,
-  };
 }
 
 /**
@@ -868,55 +845,44 @@ async function fetchWithCapacitor(url: string, arg: GlobalFetchArgs): Promise<Gl
  * @returns {Promise<GlobalFetchResult>} - The result of the fetch request.
  */
 async function fetchWithProxy(url: string, arg: GlobalFetchArgs): Promise<GlobalFetchResult> {
-  try {
-    const furl = !isTauri && !isNodeServer ? `${hubURL}/proxy2` : `/proxy2`;
-    arg.headers["Content-Type"] ??= arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json";
-    const headers = {
-      "risu-header": encodeURIComponent(JSON.stringify(arg.headers)),
-      "risu-url": encodeURIComponent(url),
-      "Content-Type": arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json",
-      ...(arg.useRisuToken && { "x-risu-tk": "use" }),
-    };
-
-    const body = arg.body instanceof URLSearchParams ? arg.body.toString() : JSON.stringify(arg.body);
-
-    const response = await fetch(furl, { body, headers, method: arg.method ?? "POST", signal: arg.abortSignal });
-    const isSuccess = response.ok && response.status >= 200 && response.status < 300;
-
-    if (arg.rawResponse) {
-      const data = new Uint8Array(await response.arrayBuffer());
-      addFetchLogInGlobalFetch("Uint8Array Response", isSuccess, url, arg);
-      return { ok: isSuccess, data, headers: Object.fromEntries(response.headers) };
-    }
-
-    const text = await response.text();
     try {
-      const data = JSON.parse(text);
-      addFetchLogInGlobalFetch(data, isSuccess, url, arg);
-      return { ok: isSuccess, data, headers: Object.fromEntries(response.headers) };
-    } catch (error) {
-      const errorMsg = text.startsWith('<!DOCTYPE') ? "Responded HTML. Is your URL, API key, and password correct?" : text;
-      addFetchLogInGlobalFetch(text, false, url, arg);
-      return { ok: false, data: errorMsg, headers: Object.fromEntries(response.headers) };
-    }
-  } catch (error) {
-    return { ok: false, data: `${error}`, headers: {} };
-  }
-}
+        const furl = getProxy2Url();
+        arg.headers ??= {};
+        arg.headers["Content-Type"] ??= arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json";
+        const nodeProxyAuth = isNodeServer ? await getNodeServerProxyAuth() : null;
+        const headers = {
+            "risu-header": encodeURIComponent(JSON.stringify(arg.headers)),
+            "risu-url": encodeURIComponent(url),
+            "Content-Type": arg.body instanceof URLSearchParams ? "application/x-www-form-urlencoded" : "application/json",
+            ...(arg.useRisuToken && { "x-risu-tk": "use" }),
+            ...(arg.requestTimeoutMs && { "risu-timeout-ms": Math.max(1, Math.floor(arg.requestTimeoutMs)).toString() }),
+            ...(nodeProxyAuth && { "risu-auth": nodeProxyAuth }),
+            ...(DBState?.db?.requestLocation && { "risu-location": DBState.db.requestLocation }),
+        };
 
-/**
- * Registers the service worker and initializes it.
- * 
- * @returns {Promise<void>} - A promise that resolves when the service worker is registered and initialized.
- */
-async function registerSw() {
-    await navigator.serviceWorker.register("/sw.js", {
-        scope: "/"
-    });
-    await sleep(100);
-    const da = await fetch('/sw/init');
-    if (!(da.status >= 200 && da.status < 300)) {
-        location.reload();
+        const body = arg.body instanceof URLSearchParams ? arg.body.toString() : JSON.stringify(arg.body);
+
+        const response = await fetch(furl, { body, headers, method: arg.method ?? "POST", signal: arg.abortSignal });
+        const isSuccess = response.ok && response.status >= 200 && response.status < 300;
+
+        if (arg.rawResponse) {
+            const data = new Uint8Array(await response.arrayBuffer());
+            addFetchLogInGlobalFetch("Uint8Array Response", isSuccess, url, arg, response.status);
+            return { ok: isSuccess, data, headers: Object.fromEntries(response.headers), status: response.status };
+        }
+
+        const text = await response.text();
+        try {
+            const data = JSON.parse(text);
+            addFetchLogInGlobalFetch(data, isSuccess, url, arg, response.status);
+            return { ok: isSuccess, data, headers: Object.fromEntries(response.headers), status: response.status };
+        } catch (error) {
+            const errorMsg = text.startsWith('<!DOCTYPE') ? "Responded HTML. Is your URL, API key, and password correct?" : text;
+            addFetchLogInGlobalFetch(text, false, url, arg, response.status);
+            return { ok: false, data: errorMsg, headers: Object.fromEntries(response.headers), status: response.status };
+        }
+    } catch (error) {
+        return { ok: false, data: `${error}`, headers: {}, status: 400 };
     }
 }
 
@@ -933,28 +899,28 @@ const re = /\\/g;
  * @param {string} data - The path to get the basename from.
  * @returns {string} - The basename of the path.
  */
-function getBasename(data: string) {
+export function getBasename(data: string) {
     const splited = data.replace(re, '/').split('/');
     const lasts = splited[splited.length - 1];
     return lasts;
 }
 
 /**
- * Retrieves unpargeable resources from the database.
+ * Retrieves uncleanable resources from the database.
  * 
- * @param {Database} db - The database to retrieve unpargeable resources from.
- * @param {'basename'|'pure'} [uptype='basename'] - The type of unpargeable resources to retrieve.
- * @returns {string[]} - An array of unpargeable resources.
+ * @param {Database} db - The database to retrieve uncleanable resources from.
+ * @param {'basename'|'pure'} [uptype='basename'] - The type of uncleanable resources to retrieve.
+ * @returns {string[]} - An array of uncleanable resources.
  */
-export function getUnpargeables(db: Database, uptype: 'basename' | 'pure' = 'basename') {
-    let unpargeable: string[] = [];
+export function getUncleanables(db: Database, uptype: 'basename' | 'pure' = 'basename') {
+    const uncleanable = new Set<string>();
 
     /**
-     * Adds a resource to the unpargeable list if it is not already included.
+     * Adds a resource to the uncleanable list if it is not already included.
      * 
      * @param {string} data - The resource to add.
      */
-    function addUnparge(data: string) {
+    function addUncleanable(data: string) {
         if (!data) {
             return;
         }
@@ -962,61 +928,67 @@ export function getUnpargeables(db: Database, uptype: 'basename' | 'pure' = 'bas
             return;
         }
         const bn = uptype === 'basename' ? getBasename(data) : data;
-        if (!unpargeable.includes(bn)) {
-            unpargeable.push(bn);
-        }
+        uncleanable.add(bn);
     }
 
-    addUnparge(db.customBackground);
-    addUnparge(db.userIcon);
+    addUncleanable(db.customBackground);
+    addUncleanable(db.userIcon);
 
     for (const cha of db.characters) {
         if (cha.image) {
-            addUnparge(cha.image);
+            addUncleanable(cha.image);
         }
         if (cha.emotionImages) {
             for (const em of cha.emotionImages) {
-                addUnparge(em[1]);
+                addUncleanable(em[1]);
             }
         }
         if (cha.type !== 'group') {
             if (cha.additionalAssets) {
                 for (const em of cha.additionalAssets) {
-                    addUnparge(em[1]);
+                    addUncleanable(em[1]);
                 }
             }
             if (cha.vits) {
                 const keys = Object.keys(cha.vits.files);
                 for (const key of keys) {
                     const vit = cha.vits.files[key];
-                    addUnparge(vit);
+                    addUncleanable(vit);
                 }
             }
             if (cha.ccAssets) {
                 for (const asset of cha.ccAssets) {
-                    addUnparge(asset.uri);
+                    addUncleanable(asset.uri);
                 }
             }
         }
     }
 
-    if(db.modules){
-        for(const module of db.modules){
+    if (db.modules) {
+        for (const module of db.modules) {
             const assets = module.assets
-            if(assets){
-                for(const asset of assets){
-                    addUnparge(asset[1])
+            if (assets) {
+                for (const asset of assets) {
+                    addUncleanable(asset[1])
                 }
             }
         }
     }
 
-    if(db.personas){
+    if (db.personas) {
         db.personas.map((v) => {
-            addUnparge(v.icon);
+            addUncleanable(v.icon);
         });
     }
-    return unpargeable;
+
+    if (db.characterOrder) {
+        db.characterOrder.forEach((item) => {
+            if (typeof item === 'object' && 'imgFile' in item) {
+                addUncleanable(item.imgFile);
+            }
+        })
+    }
+    return Array.from(uncleanable);
 }
 
 
@@ -1028,8 +1000,6 @@ export function getUnpargeables(db: Database, uptype: 'basename' | 'pure' = 'bas
  * @returns {Database} - The updated database object with replaced resources.
  */
 export function replaceDbResources(db: Database, replacer: { [key: string]: string }): Database {
-    let unpargeable: string[] = [];
-
     /**
      * Replaces a given data string with its corresponding value from the replacer object.
      * 
@@ -1067,127 +1037,6 @@ export function replaceDbResources(db: Database, replacer: { [key: string]: stri
 }
 
 /**
- * Checks and updates the database format to the latest version.
- * 
- * @returns {Promise<void>} - A promise that resolves when the database format check and update is complete.
- */
-async function checkNewFormat(): Promise<void> {
-    let db = getDatabase();
-
-    // Check data integrity
-    db.characters = db.characters.map((v) => {
-        if (!v) {
-            return null;
-        }
-        v.chaId ??= uuidv4();
-        v.type ??= 'character';
-        v.chatPage ??= 0;
-        v.chats ??= [];
-        v.customscript ??= [];
-        v.firstMessage ??= '';
-        v.globalLore ??= [];
-        v.name ??= '';
-        v.viewScreen ??= 'none';
-        v.emotionImages = v.emotionImages ?? [];
-
-        if (v.type === 'character') {
-            v.bias ??= [];
-            v.characterVersion ??= '';
-            v.creator ??= '';
-            v.desc ??= '';
-            v.utilityBot ??= false;
-            v.tags ??= [];
-            v.systemPrompt ??= '';
-            v.scenario ??= '';
-        }
-        return v;
-    }).filter((v) => {
-        return v !== null;
-    });
-
-    db.modules = (db.modules ?? []).map((v) => {
-        if (v.lorebook) {
-            v.lorebook = updateLorebooks(v.lorebook);
-        }
-        return v
-    })
-
-    db.personas = (db.personas ?? []).map((v) => {
-        v.id ??= uuidv4()
-        return v
-    })
-
-    if(!db.formatversion){
-        function checkParge(data:string){
-
-            if(data.startsWith('assets') || (data.length < 3)){
-                return data
-            }
-            else{
-                const d = 'assets/' + (data.replace(/\\/g, '/').split('assets/')[1])
-                if(!d){
-                    return data
-                }
-                return d;
-            }
-        }
-
-        db.customBackground = checkParge(db.customBackground);
-        db.userIcon = checkParge(db.userIcon);
-
-        for (let i = 0; i < db.characters.length; i++) {
-            if (db.characters[i].image) {
-                db.characters[i].image = checkParge(db.characters[i].image);
-            }
-            if (db.characters[i].emotionImages) {
-                for (let i2 = 0; i2 < db.characters[i].emotionImages.length; i2++) {
-                    if (db.characters[i].emotionImages[i2] && db.characters[i].emotionImages[i2].length >= 2) {
-                        db.characters[i].emotionImages[i2][1] = checkParge(db.characters[i].emotionImages[i2][1]);
-                    }
-                }
-            }
-        }
-
-        db.formatversion = 2;
-    }
-    if (db.formatversion < 3) {
-        for (let i = 0; i < db.characters.length; i++) {
-            let cha = db.characters[i];
-            if (cha.type === 'character') {
-                if (checkNullish(cha.sdData)) {
-                    cha.sdData = defaultSdDataFunc();
-                }
-            }
-        }
-
-        db.formatversion = 3;
-    }
-    if (db.formatversion < 4) {
-        //migration removed due to issues
-        db.formatversion = 4;
-    }
-    if (!db.characterOrder) {
-        db.characterOrder = [];
-    }
-    if (db.mainPrompt === oldMainPrompt) {
-        db.mainPrompt = defaultMainPrompt;
-    }
-    if (db.mainPrompt === oldJailbreak) {
-        db.mainPrompt = defaultJailbreak;
-    }
-    for (let i = 0; i < db.characters.length; i++) {
-        const trashTime = db.characters[i].trashTime;
-        const targetTrashTime = trashTime ? trashTime + 1000 * 60 * 60 * 24 * 3 : 0;
-        if (trashTime && targetTrashTime < Date.now()) {
-            db.characters.splice(i, 1);
-            i--;
-        }
-    }
-    setDatabase(db);
-    checkCharOrder();
-}
-
-/**
  * Checks and updates the character order in the database.
  * Ensures that all characters are properly ordered and removes any invalid entries.
  */
@@ -1195,59 +1044,59 @@ export function checkCharOrder() {
     let db = getDatabase()
     db.characterOrder = db.characterOrder ?? []
     let ordered = []
-    for(let i=0;i<db.characterOrder.length;i++){
-        const folder =db.characterOrder[i]
-        if(typeof(folder) !== 'string' && folder){
-            for(const f of folder.data){
+    for (let i = 0; i < db.characterOrder.length; i++) {
+        const folder = db.characterOrder[i]
+        if (typeof (folder) !== 'string' && folder) {
+            for (const f of folder.data) {
                 ordered.push(f)
             }
         }
-        if(typeof(folder) === 'string'){
+        if (typeof (folder) === 'string') {
             ordered.push(folder)
         }
     }
 
-    let charIdList:string[] = []
+    let charIdList: string[] = []
 
-    for(let i=0;i<db.characters.length;i++){
+    for (let i = 0; i < db.characters.length; i++) {
         const char = db.characters[i]
         const charId = char.chaId
-        if(!char.trashTime){
+        if (!char.trashTime) {
             charIdList.push(charId)
         }
-        if(!ordered.includes(charId)){
-            if(charId !== '§temp' && charId !== '§playground' && !char.trashTime){
+        if (!ordered.includes(charId)) {
+            if (charId !== '§temp' && charId !== '§playground' && !char.trashTime) {
                 db.characterOrder.push(charId)
             }
         }
     }
 
 
-    for(let i=0;i<db.characterOrder.length;i++){
-        const data =db.characterOrder[i]
-        if(typeof(data) !== 'string'){
-            if(!data){
-                db.characterOrder.splice(i,1)
+    for (let i = 0; i < db.characterOrder.length; i++) {
+        const data = db.characterOrder[i]
+        if (typeof (data) !== 'string') {
+            if (!data) {
+                db.characterOrder.splice(i, 1)
                 i--;
                 continue
             }
-            if(data.data.length === 0){
-                db.characterOrder.splice(i,1)
+            if (data.data.length === 0) {
+                db.characterOrder.splice(i, 1)
                 i--;
                 continue
             }
-            for(let i2=0;i2<data.data.length;i2++){
+            for (let i2 = 0; i2 < data.data.length; i2++) {
                 const data2 = data.data[i2]
-                if(!charIdList.includes(data2)){
-                    data.data.splice(i2,1)
+                if (!charIdList.includes(data2)) {
+                    data.data.splice(i2, 1)
                     i2--;
                 }
             }
             db.characterOrder[i] = data
         }
-        else{
-            if(!charIdList.includes(data)){
-                db.characterOrder.splice(i,1)
+        else {
+            if (!charIdList.includes(data)) {
+                db.characterOrder.splice(i, 1)
                 i--;
             }
         }
@@ -1258,58 +1107,29 @@ export function checkCharOrder() {
 }
 
 /**
- * Purges chunks of data that are not needed.
- * Removes files from the assets directory that are not in the list of unpargeable items.
- */
-async function pargeChunks(){
-    const db = getDatabase()
-    if(db.account?.useSync){
-        return
-    }
-
-    const unpargeable = getUnpargeables(db)
-    if(isTauri){
-        const assets = await readDir('assets', {baseDir: BaseDirectory.AppData})
-        for(const asset of assets){
-            const n = getBasename(asset.name)
-            if(unpargeable.includes(n)){
-            }
-            else{
-                await remove(asset.name, {baseDir: BaseDirectory.AppData})
-            }
-        }
-    }
-    else{
-        const indexes = await forageStorage.keys()
-        for(const asset of indexes){
-            if(!asset.startsWith('assets/')){
-                continue
-            }
-            const n = getBasename(asset)
-            if(unpargeable.includes(n)){
-            }
-            else{
-                await forageStorage.removeItem(asset)
-            }
-        }
-    }
-}
-
-/**
  * Retrieves the request log as a formatted string.
  * 
  * @returns {string} The formatted request log.
  */
-export function getRequestLog(){
+export function getRequestLog() {
     let logString = ''
     const b = '\n\`\`\`json\n'
     const bend = '\n\`\`\`\n'
 
-    for(const log of fetchLog){
+    for (const log of fetchLog) {
         logString += `## ${log.date}\n\n* Request URL\n\n${b}${log.url}${bend}\n\n* Request Body\n\n${b}${log.body}${bend}\n\n* Request Header\n\n${b}${log.header}${bend}\n\n`
-                    + `* Response Body\n\n${b}${log.response}${bend}\n\n* Response Success\n\n${b}${log.success}${bend}\n\n`
+            + `* Response Body\n\n${b}${log.response}${bend}\n\n* Response Success\n\n${b}${log.success}${bend}\n\n`
     }
     return logString
+}
+
+/**
+ * Retrieves the fetch logs array.
+ *
+ * @returns {fetchLog[]} The fetch logs array.
+ */
+export function getFetchLogs() {
+    return fetchLog
 }
 
 /**
@@ -1317,11 +1137,11 @@ export function getRequestLog(){
  * 
  * @param {string} url - The URL to open.
  */
-export function openURL(url:string){
-    if(isTauri){
+export function openURL(url: string) {
+    if (isTauri) {
         open(url)
     }
-    else{
+    else {
         window.open(url, "_blank")
     }
 }
@@ -1334,44 +1154,18 @@ export function openURL(url:string){
  */
 function formDataToString(formData: FormData): string {
     const params: string[] = [];
-  
+
     for (const [name, value] of formData.entries()) {
-      params.push(`${encodeURIComponent(name)}=${encodeURIComponent(value.toString())}`);
+        params.push(`${encodeURIComponent(name)}=${encodeURIComponent(value.toString())}`);
     }
-  
+
     return params.join('&');
-}
-
-/**
- * Gets the maximum context length for a given model.
- * 
- * @param {string} model - The model name.
- * @returns {number|undefined} The maximum context length, or undefined if the model is not recognized.
- */
-export function getModelMaxContext(model:string):number|undefined{
-    if(model.startsWith('gpt35')){
-        if(model.includes('16k')){
-            return 16000
-        }
-        return 4000
-    }
-    if(model.startsWith('gpt4')){
-        if(model.includes('turbo')){
-            return 128000 
-        }
-        if(model.includes('32k')){
-            return 32000
-        }
-        return 8000
-    }
-
-    return undefined
 }
 
 /**
  * A writer class for Tauri environment.
  */
-export class TauriWriter{
+export class TauriWriter {
     path: string
     firstWrite: boolean = true
 
@@ -1380,7 +1174,7 @@ export class TauriWriter{
      * 
      * @param {string} path - The file path to write to.
      */
-    constructor(path: string){
+    constructor(path: string) {
         this.path = path
     }
 
@@ -1389,7 +1183,7 @@ export class TauriWriter{
      * 
      * @param {Uint8Array} data - The data to write.
      */
-    async write(data:Uint8Array) {
+    async write(data: Uint8Array) {
         await writeFile(this.path, data, {
             append: !this.firstWrite
         })
@@ -1399,59 +1193,7 @@ export class TauriWriter{
     /**
      * Closes the writer. (No operation for TauriWriter)
      */
-    async close(){
-        // do nothing
-    }
-}
-
-/**
- * A writer class for mobile environment.
- */
-class MobileWriter{
-    path: string
-    firstWrite: boolean = true
-
-    /**
-     * Creates an instance of MobileWriter.
-     * 
-     * @param {string} path - The file path to write to.
-     */
-    constructor(path: string){
-        this.path = path
-    }
-
-    /**
-     * Writes data to the file.
-     * 
-     * @param {Uint8Array} data - The data to write.
-     */
-    async write(data:Uint8Array) {
-        if(this.firstWrite){
-            if(!await CapFS.Filesystem.checkPermissions()){
-                await CapFS.Filesystem.requestPermissions()
-            }
-            await CapFS.Filesystem.writeFile({
-                path: this.path,
-                data: Buffer.from(data).toString('base64'),
-                recursive: true,
-                directory: CapFS.Directory.Documents
-            })
-        }
-        else{
-            await CapFS.Filesystem.appendFile({
-                path: this.path,
-                data: Buffer.from(data).toString('base64'),
-                directory: CapFS.Directory.Documents
-            })
-        }
-        
-        this.firstWrite = false
-    }
-
-    /**
-     * Closes the writer. (No operation for MobileWriter)
-     */
-    async close(){
+    async close() {
         // do nothing
     }
 }
@@ -1461,7 +1203,7 @@ class MobileWriter{
  * Class representing a local writer.
  */
 export class LocalWriter {
-    writer: WritableStreamDefaultWriter | TauriWriter | MobileWriter
+    writer: WritableStreamDefaultWriter | TauriWriter
 
     /**
      * Initializes the writer.
@@ -1482,10 +1224,6 @@ export class LocalWriter {
                 return false
             }
             this.writer = new TauriWriter(filePath)
-            return true
-        }
-        if (Capacitor.isNativePlatform()) {
-            this.writer = new MobileWriter(name + '.' + ext[0])
             return true
         }
         const streamSaver = await import('streamsaver')
@@ -1538,14 +1276,14 @@ export class VirtualWriter {
      * 
      * @param {Uint8Array} data - The data to write.
      */
-    async write(data: Uint8Array): Promise<void> {
+    write(data: Uint8Array): void {
         this.buf.append(data)
     }
 
     /**
      * Closes the writer. (No operation for VirtualWriter)
      */
-    async close(): Promise<void> {
+    close(): void {
         // do nothing
     }
 }
@@ -1648,31 +1386,23 @@ if (isTauri) {
     })
 }
 
-if (Capacitor.isNativePlatform()) {
-    capStreamedFetch = registerPlugin<StreamedFetchPlugin>('CapacitorHttp', CapacitorHttp)
-
-    capStreamedFetch.addListener('streamed_fetch', (data) => {
-        try {
-            nativeFetchData[data.id]?.push(data)
-        } catch (error) {
-            console.error(error)
-        }
-    })
-    streamedFetchListening = true
-}
-
 /**
  * A class to manage a buffer that can be appended to and deappended from.
  */
 export class AppendableBuffer {
-    buffer: Uint8Array
     deapended: number = 0
+    #buffer: Uint8Array
+    #byteLength: number = 0
 
     /**
      * Creates an instance of AppendableBuffer.
      */
     constructor() {
-        this.buffer = new Uint8Array(0)
+        this.#buffer = new Uint8Array(128)
+    }
+
+    get buffer(): Uint8Array {
+        return this.#buffer.slice(0, this.#byteLength)
     }
 
     /**
@@ -1680,10 +1410,19 @@ export class AppendableBuffer {
      * @param {Uint8Array} data - The data to append.
      */
     append(data: Uint8Array) {
-        const newBuffer = new Uint8Array(this.buffer.length + data.length)
-        newBuffer.set(this.buffer, 0)
-        newBuffer.set(data, this.buffer.length)
-        this.buffer = newBuffer
+        // New way (faster)
+        const requiredLength = this.#byteLength + data.length
+        if (this.#buffer.byteLength < requiredLength) {
+            let newLength = this.#buffer.byteLength * 2
+            while (newLength < requiredLength) {
+                newLength *= 2
+            }
+            const newBuffer = new Uint8Array(newLength)
+            newBuffer.set(this.#buffer)
+            this.#buffer = newBuffer
+        }
+        this.#buffer.set(data, this.#byteLength)
+        this.#byteLength += data.length
     }
 
     /**
@@ -1691,8 +1430,9 @@ export class AppendableBuffer {
      * @param {number} length - The length to deappend.
      */
     deappend(length: number) {
-        this.buffer = this.buffer.slice(length)
+        this.#buffer = this.#buffer.slice(length)
         this.deapended += length
+        this.#byteLength -= length
     }
 
     /**
@@ -1710,7 +1450,16 @@ export class AppendableBuffer {
      * @returns {number} - The total length.
      */
     length() {
-        return this.buffer.length + this.deapended
+        return this.#byteLength + this.deapended
+    }
+
+    /**
+     * Clears the buffer.
+     */
+    clear() {
+        this.#buffer = new Uint8Array(128)
+        this.#byteLength = 0
+        this.deapended = 0
     }
 }
 
@@ -1721,41 +1470,197 @@ export class AppendableBuffer {
  * @returns {ReadableStream<Uint8Array>} - The new readable stream.
  */
 const pipeFetchLog = (fetchLogIndex: number, readableStream: ReadableStream<Uint8Array>) => {
-    let textDecoderBuffer = new AppendableBuffer()
-    let textDecoderPointer = 0
-    const textDecoder = TextDecoderStream ? (new TextDecoderStream()) : new TransformStream<Uint8Array, string>({
-        transform(chunk, controller) {
-            try {
-                textDecoderBuffer.append(chunk)
-                const decoded = new TextDecoder('utf-8', {
-                    fatal: true
-                }).decode(textDecoderBuffer.buffer)
-                let newString = decoded.slice(textDecoderPointer)
-                textDecoderPointer = decoded.length
-                controller.enqueue(newString)
-            } catch { }
-        }
-    })
-    textDecoder.readable.pipeTo(new WritableStream({
-        write(chunk) {
-            fetchLog[fetchLogIndex].response += chunk
-        }
-    }))
-    const writer = textDecoder.writable.getWriter()
-    return new ReadableStream<Uint8Array>({
+    
+    const splited = readableStream.tee();
+    
+    (async () => {
+        const text = await (new Response(splited[0])).text()
+        fetchLog[fetchLogIndex].response = text
+    })()
+    
+    return splited[1]
+}
+
+async function fetchViaProxyJobWs(url: string, arg: {
+    body: Uint8Array,
+    headers?: { [key: string]: string },
+    method: "POST" | "GET" | "PUT" | "DELETE",
+    signal?: AbortSignal,
+    requestTimeoutMs?: number,
+    chatId?: string,
+    fetchLogIndex: number
+}): Promise<Response> {
+    const auth = await getNodeServerProxyAuth();
+
+    const requestSignal = arg.signal;
+    const baseUrl = getProxyStreamJobBaseUrl();
+
+    let jobId = '';
+    const createRes = await fetch(`${baseUrl}/proxy-stream-jobs`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'risu-auth': auth
+        },
+        body: JSON.stringify({
+            url,
+            method: arg.method,
+            headers: arg.headers ?? {},
+            bodyBase64: Buffer.from(arg.body).toString('base64'),
+            timeoutMs: arg.requestTimeoutMs,
+            heartbeatSec: defaultProxyJobHeartbeatSec
+        }),
+        signal: requestSignal
+    });
+
+    if (!createRes.ok) {
+        const errText = await createRes.text();
+        throw new Error(`Proxy stream job creation failed: ${createRes.status} ${errText}`);
+    }
+
+    const created = await createRes.json() as { jobId?: string };
+    if (!created.jobId) {
+        throw new Error('Proxy stream job creation returned no jobId');
+    }
+    jobId = created.jobId;
+
+    const wsProtocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${wsProtocol}//${location.host}/proxy-stream-jobs/${encodeURIComponent(jobId)}/ws?risu-auth=${encodeURIComponent(auth)}`;
+
+    let headersReady = false;
+    let status = 200;
+    let responseHeaders: HeadersInit = { 'content-type': 'text/event-stream' };
+    let settled = false;
+    let resolveHeaders: () => void = () => {};
+    const waitHeaders = new Promise<void>((resolve) => {
+        resolveHeaders = resolve;
+    });
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const encoder = new TextEncoder();
+
+    const ws = new WebSocket(wsUrl);
+    const readable = new ReadableStream<Uint8Array>({
         start(controller) {
-            readableStream.pipeTo(new WritableStream({
-                write(chunk) {
-                    controller.enqueue(chunk)
-                    writer.write(chunk)
-                },
-                close() {
-                    controller.close()
-                    writer.close()
-                }
-            }))
+            streamController = controller;
+        },
+        cancel() {
+            try {
+                ws.close();
+            } catch {
+                // no-op
+            }
         }
-    })
+    });
+    const pipedReadable = pipeFetchLog(arg.fetchLogIndex, readable);
+
+    const ensureHeadersReady = () => {
+        if (!headersReady) {
+            headersReady = true;
+            resolveHeaders();
+        }
+    };
+
+    const closeAndEnd = () => {
+        if (settled) {
+            return;
+        }
+        settled = true;
+        if (streamController) {
+            try {
+                streamController.close();
+            } catch {
+                // no-op
+            }
+        }
+        try {
+            ws.close();
+        } catch {
+            // no-op
+        }
+    };
+
+    ws.onmessage = (event) => {
+        const parsed = parseProxyJobWsEvent(typeof event.data === 'string' ? event.data : '');
+        if (!parsed || !streamController) {
+            return;
+        }
+        switch (parsed.type) {
+            case 'job_accepted':
+            case 'ping':
+                return;
+            case 'upstream_headers':
+                status = parsed.status;
+                responseHeaders = parsed.headers ?? {};
+                ensureHeadersReady();
+                return;
+            case 'chunk':
+                ensureHeadersReady();
+                streamController.enqueue(decodeProxyJobWsChunk(parsed.dataBase64));
+                return;
+            case 'error': {
+                status = parsed.status ?? 502;
+                responseHeaders = { 'content-type': 'text/plain; charset=utf-8' };
+                ensureHeadersReady();
+                const msg = formatProxyStreamErrorMessage(parsed.status, parsed.message);
+                streamController.enqueue(encoder.encode(msg));
+                closeAndEnd();
+                return;
+            }
+            case 'done':
+                ensureHeadersReady();
+                closeAndEnd();
+                return;
+        }
+    };
+
+    ws.onerror = () => {
+        if (!streamController) {
+            return;
+        }
+        status = 502;
+        responseHeaders = { 'content-type': 'text/plain; charset=utf-8' };
+        ensureHeadersReady();
+        streamController.enqueue(encoder.encode('Proxy WebSocket stream error'));
+        closeAndEnd();
+    };
+
+    ws.onclose = () => {
+        if (!headersReady) {
+            status = 502;
+            responseHeaders = { 'content-type': 'text/plain; charset=utf-8' };
+            ensureHeadersReady();
+        }
+        closeAndEnd();
+    };
+
+    const abortHandler = () => {
+        status = 499;
+        responseHeaders = { 'content-type': 'text/plain; charset=utf-8' };
+        ensureHeadersReady();
+        if (streamController && !settled) {
+            streamController.enqueue(encoder.encode('Aborted'));
+        }
+        void fetch(`${baseUrl}/proxy-stream-jobs/${encodeURIComponent(jobId)}`, {
+            method: 'DELETE',
+            headers: {
+                'risu-auth': auth
+            }
+        }).catch(() => {});
+        closeAndEnd();
+    };
+    if (requestSignal?.aborted) {
+        abortHandler();
+    }
+    else {
+        requestSignal?.addEventListener('abort', abortHandler, { once: true });
+    }
+
+    await waitHeaders;
+    requestSignal?.removeEventListener('abort', abortHandler);
+    return new Response(pipedReadable, {
+        status,
+        headers: new Headers(responseHeaders)
+    });
 }
 
 /**
@@ -1774,92 +1679,158 @@ const pipeFetchLog = (fetchLogIndex: number, readableStream: ReadableStream<Uint
  * @returns {number} status - The response status code.
  * @throws {Error} - Throws an error if the request is aborted or if there is an error in the response.
  */
-export async function fetchNative(url:string, arg:{
-    body:string,
-    headers?:{[key:string]:string},
-    method?:"POST",
-    signal?:AbortSignal,
-    useRisuTk?:boolean,
-    chatId?:string
-}):Promise<{ body: ReadableStream<Uint8Array>; headers: Headers; status: number }> {
+export async function fetchNative(url: string, arg: {
+    body?: string | Uint8Array | ArrayBuffer,
+    headers?: { [key: string]: string },
+    method?: "POST" | "GET" | "PUT" | "DELETE",
+    signal?: AbortSignal,
+    useRisuTk?: boolean,
+    chatId?: string
+    interceptor?: string
+    requestTimeoutMs?: number
+    networkRoute?: 'auto' | 'local_network'
+}): Promise<Response> {
+
+    const useInterceptor = !!arg.interceptor
+    console.log(arg.body, 'body')
+    if (arg.body === undefined && (arg.method === 'POST' || arg.method === 'PUT')) {
+        throw new Error('Body is required for POST and PUT requests')
+    }
+
+    arg.method = arg.method ?? 'POST'
+
     let headers = arg.headers ?? {}
+    let realBody: Uint8Array
+
+    if (arg.method === 'GET' || arg.method === 'DELETE') {
+        realBody = undefined
+    }
+    else if (typeof arg.body === 'string') {
+        let body: string = arg.body
+        if(useInterceptor) {
+            for (const interceptor of bodyIntercepterStore) {
+                try {
+                    body = await interceptor.callback(body, arg.interceptor) || body
+                }
+                catch (e) {
+                    console.error(e)
+                }
+            }
+        }
+        realBody = new TextEncoder().encode(body)
+    }
+    else if (arg.body instanceof Uint8Array) {
+        realBody = arg.body
+    }
+    else if (arg.body instanceof ArrayBuffer) {
+        realBody = new Uint8Array(arg.body)
+    }
+    else {
+        throw new Error('Invalid body type')
+    }
+
     const db = getDatabase()
+    const useLocalNetworkRoute = arg.networkRoute === 'local_network' && isLocalNetworkUrl(url)
+    if (useLocalNetworkRoute && !isTauri && !isNodeServer) {
+        throw new Error(webLocalNetworkBlockedMessage)
+    }
     let throughProxy = (!isTauri) && (!isNodeServer) && (!db.usePlainFetch)
+    if (useLocalNetworkRoute) {
+        if (isNodeServer) {
+            throughProxy = true
+        }
+        else if (isTauri) {
+            throughProxy = false
+        }
+    }
+    const timeoutSignal = buildTimeoutSignal(arg.signal, arg.requestTimeoutMs)
+    const requestSignal = timeoutSignal.signal
     let fetchLogIndex = addFetchLog({
-        body: arg.body,
+        body: new TextDecoder().decode(realBody),
         headers: arg.headers,
         response: 'Streamed Fetch',
         success: true,
         url: url,
         resType: 'stream',
-        chatId: arg.chatId
+        chatId: arg.chatId,
     })
-    if(isTauri){
+    try {
+        if (window.userScriptFetch && !throughProxy) {
+            return await window.userScriptFetch(url, {
+            body: realBody as any,
+            headers: headers,
+            method: arg.method,
+            signal: requestSignal
+        })
+        }
+        else if (isTauri) {
         fetchIndex++
-        if(arg.signal && arg.signal.aborted){
+        if (requestSignal && requestSignal.aborted) {
             throw new Error('aborted')
         }
-        if(fetchIndex >= 100000){
+        if (fetchIndex >= 100000) {
             fetchIndex = 0
         }
-        let fetchId = fetchIndex.toString().padStart(5,'0')
+        let fetchId = fetchIndex.toString().padStart(5, '0')
         nativeFetchData[fetchId] = []
         let resolved = false
 
         let error = ''
-        while(!streamedFetchListening){
+        while (!streamedFetchListening) {
             await sleep(100)
         }
-        if(isTauri){
+        if (isTauri) {
             invoke('streamed_fetch', {
                 id: fetchId,
                 url: url,
                 headers: JSON.stringify(headers),
-                body: arg.body,
+                body: realBody ? Buffer.from(realBody).toString('base64') : '',
+                method: arg.method,
+                timeout_secs: arg.requestTimeoutMs ? Math.max(1, Math.ceil(arg.requestTimeoutMs / 1000)) : undefined
             }).then((res) => {
                 try {
                     const parsedRes = JSON.parse(res as string)
-                    if(!parsedRes.success){
+                    if (!parsedRes.success) {
                         error = parsedRes.body
                         resolved = true
-                    }   
-                } catch (error) {
-                    error = JSON.stringify(error)
+                    }
+                } catch (e) {
+                    error = JSON.stringify(e)
                     resolved = true
                 }
             })
         }
-        else if(capStreamedFetch){
+        else if (capStreamedFetch) {
             capStreamedFetch.streamedFetch({
                 id: fetchId,
                 url: url,
                 headers: headers,
-                body: Buffer.from(arg.body).toString('base64'),
+                body: realBody ? Buffer.from(realBody).toString('base64') : '',
             }).then((res) => {
-                if(!res.success){
+                if (!res.success) {
                     error = res.error
                     resolved = true
                 }
             })
         }
 
-        let resHeaders:{[key:string]:string} = null
+        let resHeaders: { [key: string]: string } = null
         let status = 400
 
-        let readableStream = pipeFetchLog(fetchLogIndex,new ReadableStream<Uint8Array>({
+        let readableStream = pipeFetchLog(fetchLogIndex, new ReadableStream<Uint8Array>({
             async start(controller) {
-                while(!resolved || nativeFetchData[fetchId].length > 0){
-                    if(nativeFetchData[fetchId].length > 0){
+                while (!resolved || nativeFetchData[fetchId].length > 0) {
+                    if (nativeFetchData[fetchId].length > 0) {
                         const data = nativeFetchData[fetchId].shift()
-                        if(data.type === 'chunk'){
+                        if (data.type === 'chunk') {
                             const chunk = Buffer.from(data.body, 'base64')
                             controller.enqueue(chunk as unknown as Uint8Array)
                         }
-                        if(data.type === 'headers'){
+                        if (data.type === 'headers') {
                             resHeaders = data.body
                             status = data.status
                         }
-                        if(data.type === 'end'){
+                        if (data.type === 'end') {
                             resolved = true
                         }
                     }
@@ -1869,56 +1840,85 @@ export async function fetchNative(url:string, arg:{
             }
         }))
 
-        while(resHeaders === null && !resolved){
+        while (resHeaders === null && !resolved) {
             await sleep(10)
         }
 
-        if(resHeaders === null){
+        if (resHeaders === null) {
             resHeaders = {}
         }
 
-        if(error !== ''){
+        if (error !== '') {
             throw new Error(error)
         }
 
-        return {
-            body: readableStream,
+        return new Response(readableStream, {
             headers: new Headers(resHeaders),
             status: status
-        }
+        })
 
 
     }
-    else if(throughProxy){
-        const r = await fetch(hubURL + `/proxy2`, {
-            body: arg.body,
+    else if (throughProxy) {
+        const useProxyJobWs = isNodeServer
+            && arg.interceptor === 'openai_streaming'
+            && arg.method === 'POST'
+            && useLocalNetworkRoute;
+        const nodeProxyAuth = isNodeServer ? await getNodeServerProxyAuth() : null;
+
+        if (useProxyJobWs) {
+            try {
+                return await fetchViaProxyJobWs(url, {
+                    body: realBody,
+                    headers,
+                    method: arg.method,
+                    signal: requestSignal,
+                    requestTimeoutMs: arg.requestTimeoutMs,
+                    chatId: arg.chatId,
+                    fetchLogIndex
+                });
+            } catch (wsErr) {
+                console.warn('[ProxyJobWS] fallback to /proxy2 due to error:', wsErr);
+            }
+        }
+
+        const r = await fetch(getProxy2Url(), {
+            body: realBody as any,
             headers: arg.useRisuTk ? {
                 "risu-header": encodeURIComponent(JSON.stringify(headers)),
                 "risu-url": encodeURIComponent(url),
                 "Content-Type": "application/json",
-                "x-risu-tk": "use"
-            }: {
+                "x-risu-tk": "use",
+                ...(arg.requestTimeoutMs && { "risu-timeout-ms": Math.max(1, Math.floor(arg.requestTimeoutMs)).toString() }),
+                ...(nodeProxyAuth ? { "risu-auth": nodeProxyAuth } : {}),
+                ...(DBState?.db?.requestLocation && { "risu-location": DBState.db.requestLocation }),
+            } : {
                 "risu-header": encodeURIComponent(JSON.stringify(headers)),
                 "risu-url": encodeURIComponent(url),
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
+                ...(arg.requestTimeoutMs && { "risu-timeout-ms": Math.max(1, Math.floor(arg.requestTimeoutMs)).toString() }),
+                ...(nodeProxyAuth ? { "risu-auth": nodeProxyAuth } : {}),
+                ...(DBState?.db?.requestLocation && { "risu-location": DBState.db.requestLocation }),
             },
-            method: "POST",
-            signal: arg.signal
+            method: arg.method,
+            signal: requestSignal
         })
 
-        return {
-            body: pipeFetchLog(fetchLogIndex, r.body),
+        return new Response(r.body, {
             headers: r.headers,
             status: r.status
-        }
+        })
     }
-    else{
+    else {
         return await fetch(url, {
-            body: arg.body,
+            body: realBody as any,
             headers: headers,
             method: arg.method,
-            signal: arg.signal
+            signal: requestSignal,
         })
+    }
+    } finally {
+        timeoutSignal.cleanup()
     }
 }
 
@@ -1928,7 +1928,7 @@ export async function fetchNative(url:string, arg:{
  * @param {ReadableStream<Uint8Array>} stream - The readable stream to convert.
  * @returns {Promise<string>} A promise that resolves to the text content of the stream.
  */
-export function textifyReadableStream(stream:ReadableStream<Uint8Array>){
+export function textifyReadableStream(stream: ReadableStream<Uint8Array>) {
     return new Response(stream).text()
 }
 
@@ -1937,7 +1937,7 @@ export function textifyReadableStream(stream:ReadableStream<Uint8Array>){
  * If the document is currently in fullscreen mode, it exits fullscreen.
  * If the document is not in fullscreen mode, it requests fullscreen with navigation UI hidden.
  */
-export function toggleFullscreen(){
+export function toggleFullscreen() {
     const fullscreenElement = document.fullscreenElement
     fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen({
         navigationUI: "hide"
@@ -1950,41 +1950,10 @@ export function toggleFullscreen(){
  * @param {string} data - The input string to be processed.
  * @returns {string} The processed string with non-Latin characters removed, multiple spaces replaced by a single space, and trimmed.
  */
-export function trimNonLatin(data:string){
-    return data .replace(/[^\x00-\x7F]/g, "")
-                .replace(/ +/g, ' ')
-                .trim()
-}
-
-/**
- * Updates the height mode of the document based on the value stored in the database.
- * 
- * The height mode can be one of the following values: 'auto', 'vh', 'dvh', 'lvh', 'svh', or 'percent'.
- * The corresponding CSS variable '--risu-height-size' is set accordingly.
- */
-export function updateHeightMode(){
-    const db = getDatabase()
-    const root = document.querySelector(':root') as HTMLElement;
-    switch(db.heightMode){
-        case 'auto':
-            root.style.setProperty('--risu-height-size', '100%');
-            break
-        case 'vh':
-            root.style.setProperty('--risu-height-size', '100vh');
-            break
-        case 'dvh':
-            root.style.setProperty('--risu-height-size', '100dvh');
-            break
-        case 'lvh':
-            root.style.setProperty('--risu-height-size', '100lvh');
-            break
-        case 'svh':
-            root.style.setProperty('--risu-height-size', '100svh');
-            break
-        case 'percent':
-            root.style.setProperty('--risu-height-size', '100%');
-            break
-    }
+export function trimNonLatin(data: string) {
+    return data.replace(/[^\x00-\x7F]/g, "")
+        .replace(/ +/g, ' ')
+        .trim()
 }
 
 /**
@@ -1992,8 +1961,8 @@ export function updateHeightMode(){
  * 
  * This class is used to provide a no-op implementation of a writer, making it compatible with other writer interfaces.
  */
-export class BlankWriter{
-    constructor(){
+export class BlankWriter {
+    constructor() {
     }
 
     /**
@@ -2001,7 +1970,7 @@ export class BlankWriter{
      * 
      * This method does nothing and is provided for compatibility with other writer interfaces.
      */
-    async init(){
+    async init() {
         //do nothing, just to make compatible with other writer
     }
 
@@ -2013,7 +1982,7 @@ export class BlankWriter{
      * @param {string} key - The key associated with the data.
      * @param {Uint8Array|string} data - The data to be written.
      */
-    async write(key:string,data:Uint8Array|string){
+    async write(key: string, data: Uint8Array | string) {
         //do nothing, just to make compatible with other writer
     }
 
@@ -2022,19 +1991,19 @@ export class BlankWriter{
      * 
      * This method does nothing and is provided for compatibility with other writer interfaces.
      */
-    async end(){
+    async end() {
         //do nothing, just to make compatible with other writer
     }
 }
 
-export async function loadInternalBackup(){
-    
-    const keys = isTauri ? (await readDir('database', {baseDir: BaseDirectory.AppData})).map((v) => {
+export async function loadInternalBackup() {
+
+    const keys = isTauri ? (await readDir('database', { baseDir: BaseDirectory.AppData })).map((v) => {
         return v.name
     }) : (await forageStorage.keys())
-    let internalBackups:string[] = []
-    for(const key of keys){
-        if(key.includes('dbbackup-')){
+    let internalBackups: string[] = []
+    for (const key of keys) {
+        if (key.includes('dbbackup-')) {
             internalBackups.push(key)
         }
     }
@@ -2042,7 +2011,7 @@ export async function loadInternalBackup(){
     const selectOptions = [
         'Cancel',
         ...(internalBackups.map((a) => {
-            return (new Date(parseInt(a.replace('database/dbbackup-', '').replace('dbbackup-','')) * 100)).toLocaleString()
+            return (new Date(parseInt(a.replace('database/dbbackup-', '').replace('dbbackup-', '')) * 100)).toLocaleString()
         }))
     ]
 
@@ -2050,23 +2019,23 @@ export async function loadInternalBackup(){
         await alertSelect(selectOptions)
     ) - 1
 
-    if(alertResult === -1){
+    if (alertResult === -1) {
         return
     }
 
     const selectedBackup = internalBackups[alertResult]
 
     const data = isTauri ? (
-        await readFile('database/' + selectedBackup, {baseDir: BaseDirectory.AppData})
+        await readFile('database/' + selectedBackup, { baseDir: BaseDirectory.AppData })
     ) : (await forageStorage.getItem(selectedBackup))
 
     setDatabase(
         await decodeRisuSave(Buffer.from(data) as unknown as Uint8Array)
     )
 
-    await alertNormal('Loaded backup')
+    alertNormal('Loaded backup')
 
-    
+
 
 }
 
@@ -2074,15 +2043,15 @@ export async function loadInternalBackup(){
  * A debugging class for performance measurement.
 */
 
-export class PerformanceDebugger{
-    kv:{[key:string]:number[]} = {}
-    startTime:number
-    endTime:number
+export class PerformanceDebugger {
+    kv: { [key: string]: number[] } = {}
+    startTime: number
+    endTime: number
 
     /**
      * Starts the timing measurement.
     */
-    start(){
+    start() {
         this.startTime = performance.now()
     }
 
@@ -2091,9 +2060,9 @@ export class PerformanceDebugger{
      * 
      * @param {string} key - The key to associate with the recorded time.
     */
-    endAndRecord(key:string){
+    endAndRecord(key: string) {
         this.endTime = performance.now()
-        if(!this.kv[key]){
+        if (!this.kv[key]) {
             this.kv[key] = []
         }
         this.kv[key].push(this.endTime - this.startTime)
@@ -2104,7 +2073,7 @@ export class PerformanceDebugger{
      * 
      * @param {string} key - The key to associate with the recorded time.
     */
-    endAndRecordAndStart(key:string){
+    endAndRecordAndStart(key: string) {
         this.endAndRecord(key)
         this.start()
     }
@@ -2112,23 +2081,316 @@ export class PerformanceDebugger{
     /**
      * Logs the average time for each key to the console.
     */
-    log(){
-        let table:{[key:string]:number} = {}
+    log() {
+        let table: { [key: string]: number } = {}
 
-        for(const key in this.kv){
-            table[key] = this.kv[key].reduce((a,b) => a + b, 0) / this.kv[key].length
+        for (const key in this.kv) {
+            table[key] = this.kv[key].reduce((a, b) => a + b, 0) / this.kv[key].length
         }
 
 
         console.table(table)
     }
 
-    combine(other:PerformanceDebugger){
-        for(const key in other.kv){
-            if(!this.kv[key]){
+    combine(other: PerformanceDebugger) {
+        for (const key in other.kv) {
+            if (!this.kv[key]) {
                 this.kv[key] = []
             }
             this.kv[key].push(...other.kv[key])
         }
     }
+}
+
+export function getLanguageCodes() {
+    let languageCodes: {
+        code: string
+        name: string
+    }[] = []
+
+    for (let i = 0x41; i <= 0x5A; i++) {
+        for (let j = 0x41; j <= 0x5A; j++) {
+            languageCodes.push({
+                code: String.fromCharCode(i) + String.fromCharCode(j),
+                name: ''
+            })
+        }
+    }
+
+    languageCodes = languageCodes.map(v => {
+        return {
+            code: v.code.toLocaleLowerCase(),
+            name: new Intl.DisplayNames([
+                DBState.db.language === 'cn' ? 'zh' : DBState.db.language
+            ], {
+                type: 'language',
+                fallback: 'none'
+            }).of(v.code)
+        }
+    }).filter((a) => {
+        return a.name
+    }).sort((a, b) => a.name.localeCompare(b.name))
+
+    return languageCodes
+}
+
+export function getVersionString(): string {
+    let versionString = appVer
+    if (window.location.hostname === 'nightly.risuai.xyz') {
+        versionString = 'Nightly Build'
+    }
+    if (window.location.hostname === 'stable.risuai.xyz') {
+        versionString += ' (Stable)';
+    }
+    return versionString
+}
+
+export function toGetter<T extends object>(
+    getterFn: () => T,
+    args?: {
+        //blocks this.children from being accessed
+        restrictChildren:string[]
+    }
+): T {
+
+    const dummyTarget = () => { };
+
+    return new Proxy(dummyTarget, {
+        get(target, prop, receiver) {
+
+            const realInstance = getterFn();
+            
+            if (args?.restrictChildren && args.restrictChildren.includes(prop as string)) {
+                throw new Error(`Access to property '${String(prop)}' is restricted`);
+            }
+
+            if (realInstance === null || realInstance === undefined) {
+                return (realInstance as any)[prop];
+            }
+
+            const value = Reflect.get(realInstance as object, prop);
+
+            if (typeof value === 'function') {
+                return value.bind(realInstance);
+            }
+
+            return value;
+        },
+
+        set(target, prop, value, receiver) {
+
+            if(args?.restrictChildren && args.restrictChildren.includes(prop as string)) {
+                throw new Error(`Access to property '${String(prop)}' is restricted`);
+            }
+            const realInstance = getterFn();
+            return Reflect.set(realInstance as object, prop, value, receiver);
+        },
+
+        has(target, prop) {
+            const realInstance = getterFn();
+            return Reflect.has(realInstance as object, prop);
+        },
+
+        ownKeys(target) {
+            const realInstance = getterFn();
+            return Reflect.ownKeys(realInstance as object);
+        },
+
+        construct(target, argArray, newTarget) {
+            const realInstance = getterFn() as any;
+            return new realInstance(...argArray);
+        },
+
+        deleteProperty(target, prop) {
+            const realInstance = getterFn();
+            return Reflect.deleteProperty(realInstance as object, prop);
+        },
+
+        getPrototypeOf() {
+            const realInstance = getterFn();
+            return Reflect.getPrototypeOf(realInstance as object);
+        }
+    }) as unknown as T;
+}
+
+const countriesWithAiLaw = new Set<string>([
+
+    // EU
+    // AI Act
+    // https://artificialintelligenceact.eu/
+    
+    "AT",
+    "BE",
+    "BG",
+    "HR",
+    "CY",
+    "CZ",
+    "DK",
+    "EE",
+    "FI",
+    "FR",
+    "DE",
+    "EL",
+    "GR",
+    "HU",
+    "IE",
+    "IT",
+    "LV",
+    "LT",
+    "LU",
+    "MT",
+    "NL",
+    "PL",
+    "PT",
+    "RO",
+    "SK",
+    "SI",
+    "ES",
+    "SE",
+
+    //China 
+    //Measures for Labeling of AI-Generated Synthetic Content
+    // 关于印发《人工智能生成合成内容标识办法》的通知 
+    // https://www.cac.gov.cn/2025-03/14/c_1743654684782215.htm
+    "CN",
+
+    //Although CN Law doesn't apply, just in case
+    "HK",
+    "MO",
+
+    //TW isn't under mainland china jurisdiction
+    //de facto, de jure in TW law, unlike HK and MO,
+    //So we don't include it for now
+    //"TW", 
+
+    // Republic of Korea
+    // AI Basic Act
+    // 인공지능 발전과 신뢰 기반 조성 등에 관한 기본법
+    // https://www.law.go.kr/%EB%B2%95%EB%A0%B9/%EC%9D%B8%EA%B3%B5%EC%A7%80%EB%8A%A5%20%EB%B0%9C%EC%A0%84%EA%B3%BC%20%EC%8B%A0%EB%A2%B0%20%EA%B8%B0%EB%B0%98%20%EC%A1%B0%EC%84%B1%20%EB%93%B1%EC%97%90%20%EA%B4%80%ED%95%9C%20%EA%B8%B0%EB%B3%B8%EB%B2%95/(20676,20250121)
+    "KR",
+
+    // Vietnam
+    // Digital Tech Law
+    // Luật Công nghệ số
+    "VN",
+
+])
+
+export function aiLawApplies(): boolean {
+
+    //TODO: implement actual logic
+    //lets now assume it always applies
+    //so we don't have legal issues later
+
+    return true
+}
+
+export function aiWatermarkingLawApplies(): boolean {
+
+    //TODO: implement actual logic
+    //lets now assume it is false for now,
+    //becuase very few countries have it for now
+    return false
+}
+
+export const chatFoldedState = $state<{
+    data: null| {
+        targetCharacterId: string,
+        targetChatId: string,
+        targetMessageId: string,
+    }
+}>({
+    data: null
+})
+
+//Since its exported, we cannot use $derived here
+export let chatFoldedStateMessageIndex = $state({
+    index: -1
+})
+
+$effect.root(() => {
+    $effect(() => {
+        if(!chatFoldedState.data){
+            return
+        }
+        const char = DBState.db.characters[selIdState.selId]
+        const chat = char.chats[char.chatPage]
+        if(chatFoldedState.data.targetCharacterId !== char.chaId){
+            chatFoldedState.data = null
+        }
+        if(chatFoldedState.data.targetChatId !== chat.id){
+            chatFoldedState.data = null
+        }
+    })
+
+    $effect(() => {
+        if(chatFoldedState.data === null){
+            chatFoldedStateMessageIndex.index = -1
+            return
+        }
+        const char = DBState.db.characters[selIdState.selId]
+        const chat = char.chats[char.chatPage]
+        const messageIndex = chat.message.findIndex((v) => {
+            return chatFoldedState.data?.targetMessageId === v.chatId
+        })
+        if(messageIndex === -1){
+            console.warn('Target message for folding id' + chatFoldedState.data?.targetMessageId + ' not found')
+            chatFoldedStateMessageIndex.index = -1
+            return
+        }
+        chatFoldedStateMessageIndex.index = messageIndex
+    })
+})
+
+export function foldChatToMessage(targetMessageIdOrIndex: string | number) {
+    let targetMessageId = ''
+    if (typeof targetMessageIdOrIndex === 'number') {
+        const char = getCurrentCharacter()
+        const chat = char.chats[char.chatPage]
+        const message = chat.message[targetMessageIdOrIndex]
+        targetMessageId = message.chatId
+    }
+    else{
+        targetMessageId = targetMessageIdOrIndex
+    }
+    const char = getCurrentCharacter()
+    const chat = char.chats[char.chatPage]
+    chatFoldedState.data = {
+        targetCharacterId: char.chaId,
+        targetChatId: chat.id,
+        targetMessageId: targetMessageId,
+    }
+}
+
+export function changeChatTo(IdOrIndex: string | number) {
+    let index = -1
+    if (typeof IdOrIndex === 'number') {
+        index = IdOrIndex
+    }
+
+    if (typeof IdOrIndex === 'string') {
+        const currentCharacter = getCurrentCharacter()
+        index = currentCharacter.chats.findIndex((v) => {
+            return v.id === IdOrIndex
+        })
+    }
+
+    if(index === -1){
+        return
+    }
+
+    DBState.db.characters[selIdState.selId].chatPage = index
+    ReloadGUIPointer.set(Math.random())
+}
+
+export function createChatCopyName(originalName: string,type:'Copy'|'Branch'): string {
+    let name = originalName.replaceAll(/\(((Copy|Branch)( \d+)?)\)$/g, '').trim()
+    let copyIndex = 1
+    let newName = `${name} (${type})`
+    const char = getCurrentCharacter()
+    while (char.chats.find((v) => v.name === newName)) {
+        copyIndex++
+        newName = `${name} (${type} ${copyIndex})`
+    }
+    return newName
 }

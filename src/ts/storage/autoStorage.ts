@@ -1,5 +1,6 @@
 import localforage from "localforage"
-import { isNodeServer, replaceDbResources } from "../globalApi.svelte"
+import { replaceDbResources } from "../globalApi.svelte"
+import { isNodeServer } from "src/ts/platform"
 import { NodeStorage } from "./nodeStorage"
 import { OpfsStorage } from "./opfsStorage"
 import { alertInput, alertSelect, alertStore } from "../alert"
@@ -7,13 +8,11 @@ import { getDatabase, type Database } from "./database.svelte"
 import { AccountStorage } from "./accountStorage"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave";
 import { language } from "src/lang"
-import { MobileStorage } from "./mobileStorage"
-import { Capacitor } from "@capacitor/core"
 
 export class AutoStorage{
     isAccount:boolean = false
 
-    realStorage:LocalForage|NodeStorage|OpfsStorage|AccountStorage|MobileStorage
+    realStorage:LocalForage|NodeStorage|OpfsStorage|AccountStorage
 
     async setItem(key:string, value:Uint8Array):Promise<string|null> {
         await this.Init()
@@ -46,7 +45,7 @@ export class AutoStorage{
         if(localStorage.getItem('dosync') === 'avoid'){
             return false
         }
-        if((localStorage.getItem('dosync') === 'sync' || db.account?.useSync) && (localStorage.getItem('accountst') !== 'able')){
+        if((localStorage.getItem('dosync') === 'sync' || db?.account?.useSync) && (localStorage.getItem('accountst') !== 'able')){
             const keys = await this.realStorage.keys()
             let i = 0;
             const accountStorage = new AccountStorage()
@@ -117,15 +116,11 @@ export class AutoStorage{
         return false
     }
 
-    private async Init(){
+    async Init(){
         if(!this.realStorage){
             if(localStorage.getItem('accountst') === 'able'){
                 this.realStorage = new AccountStorage()
                 this.isAccount = true
-                return
-            }
-            if(Capacitor.isNativePlatform()){
-                this.realStorage = new MobileStorage()
                 return
             }
             if(isNodeServer){

@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { ArrowLeft } from "lucide-svelte";
+    import { ArrowLeft } from "@lucide/svelte";
     import { language } from "src/lang";
     import { PlaygroundStore, SizeStore, selectedCharID } from "src/ts/stores.svelte";
     import PlaygroundEmbedding from "./PlaygroundEmbedding.svelte";
@@ -12,8 +12,14 @@
     import { DBState } from 'src/ts/stores.svelte';
     import PlaygroundImageGen from "./PlaygroundImageGen.svelte";
     import PlaygroundParser from "./PlaygroundParser.svelte";
-    import ToolConvertion from "./ToolConvertion.svelte";
+    import ToolConversion from "./ToolConversion.svelte";
     import { joinMultiuserRoom } from "src/ts/sync/multiuser";
+    import PlaygroundSubtitle from "./PlaygroundSubtitle.svelte";
+    import PlaygroundImageTrans from "./PlaygroundImageTrans.svelte";
+    import PlaygroundTranslation from "./PlaygroundTranslation.svelte";
+    import PlaygroundMcp from "./PlaygroundMCP.svelte";
+    import PlaygroundDocs from "./PlaygroundDocs.svelte";
+    import PlaygroundInlayExplorer from './PlaygroundInlayExplorer.svelte';
 
     let easterEggTouch = $state(0)
 
@@ -46,12 +52,17 @@
 
 <div class="h-full w-full flex flex-col overflow-y-auto items-center">
     {#if $PlaygroundStore === 1}
-        <h2 class="text-4xl text-textcolor my-6 font-black relative">{language.playground}</h2>
+        <h2 class="text-4xl text-textcolor my-6 font-black relative">{language.playground.playground}</h2>
         <div class="grid grid-cols-1 gap-4 md:grid-cols-2 w-full max-w-4xl p-2">
             <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1 md:col-span-2" onclick={() => {
                 playgroundChat()
             }}>
                 <h1 class="text-2xl font-bold text-start">{language.Chat}</h1>
+            </button>
+            <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
+                PlaygroundStore.set(13)
+            }}>
+                <h1 class="text-2xl font-bold text-start">CBS Doc</h1>
             </button>
             <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
                 PlaygroundStore.set(3)
@@ -82,6 +93,31 @@
                 PlaygroundStore.set(8)
             }}>
                 <h1 class="text-2xl font-bold text-start">Parser</h1>
+            </button>
+            <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
+                PlaygroundStore.set(9)
+            }}>
+                <h1 class="text-2xl font-bold text-start">{language.subtitles}</h1>
+            </button>
+            <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
+                PlaygroundStore.set(10)
+            }}>
+                <h1 class="text-2xl font-bold text-start">{language.imageTranslation}</h1>
+            </button>
+            <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
+                PlaygroundStore.set(11)
+            }}>
+                <h1 class="text-2xl font-bold text-start">{language.translator}</h1>
+            </button>
+            <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
+                PlaygroundStore.set(12)
+            }}>
+                <h1 class="text-2xl font-bold text-start">MCP</h1>
+            </button>
+            <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
+                PlaygroundStore.set(14)
+            }}>
+                <h1 class="text-2xl font-bold text-start">{language.playground.inlayExplorer}</h1>
             </button>
             <button class="bg-darkbg rounded-md p-6 flex flex-col transition-shadow hover:ring-1" onclick={() => {
                 PlaygroundStore.set(101)
@@ -139,8 +175,26 @@
             {#if $PlaygroundStore === 8}
                 <PlaygroundParser/>
             {/if}  
+            {#if $PlaygroundStore === 9}
+                <PlaygroundSubtitle/>
+            {/if}
+            {#if $PlaygroundStore === 10}
+               <PlaygroundImageTrans/>
+            {/if}
+            {#if $PlaygroundStore === 11}
+                <PlaygroundTranslation/>
+            {/if}
+            {#if $PlaygroundStore === 12}
+                <PlaygroundMcp/>
+            {/if}
+            {#if $PlaygroundStore === 13}
+                <PlaygroundDocs/>
+            {/if}
+            {#if $PlaygroundStore === 14}
+                <PlaygroundInlayExplorer/>
+            {/if}
             {#if $PlaygroundStore === 101}
-                <ToolConvertion/>
+                <ToolConversion/>
             {/if}  
         </div>
     {/if}

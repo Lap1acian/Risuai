@@ -1,19 +1,19 @@
 import { writable } from "svelte/store"
 import { getDatabase } from "./database.svelte"
-import { hubURL } from "../characterCards"
 import localforage from "localforage"
-import { alertLogin, alertStore, alertWait } from "../alert"
-import { forageStorage, getUnpargeables } from "../globalApi.svelte"
+import { alertLogin, alertNormalWait, alertStore } from "../alert"
+import { forageStorage, getUncleanables } from "../globalApi.svelte"
 import { encodeRisuSaveLegacy } from "./risuSave"
 import { v4 } from "uuid"
 import { language } from "src/lang"
+import { sleep } from "../util"
+import { fetchProtectedResource } from "../sionyw"
 
 export const AccountWarning = writable('')
 const risuSession = Date.now().toFixed(0)
 const cachedForage = localforage.createInstance({name: "risuaiAccountCached"})
 
 let seenWarnings:string[] = []
-let lastDbSave = 0
 
 export class AccountStorage{
     auth:string
@@ -22,27 +22,26 @@ export class AccountStorage{
     async setItem(key:string, value:Uint8Array) {
         this.checkAuth()
         let da:Response
+
+        let daText:string|undefined = undefined
+        const getDaText = async () => {
+            if(daText === undefined){
+                daText = await da.text()
+            }
+            return daText
+        }
+
+
         while((!da) || da.status === 403){
 
             const saveDate = Date.now().toFixed(0)
 
-            if(key === 'database/database.bin' && Date.now() - lastDbSave < 10000){
-                console.log('saving in cache')
-                //only save in cache if it's database and last save is less than 10 seconds
-                await cachedForage.setItem(key, value).then(() => {
-                    cachedForage.setItem(key + '__date', saveDate)
-                })
-                return key
-            }
-            lastDbSave = Date.now()
-
-            da = await fetch(hubURL + '/api/account/write', {
+            da = await fetchProtectedResource('/api/account/write', {
                 method: "POST",
-                body: value,
+                body: value as any,
                 headers: {
-                    'content-type': 'application/json',
+                    'content-type': 'application/octet-stream',
                     'x-risu-key': key,
-                    'x-risu-auth': this.auth,
                     'X-Format': 'nocheck',
                     'x-risu-session': risuSession,
                     'x-risu-save-date': saveDate
@@ -55,7 +54,7 @@ export class AccountStorage{
             }
 
             if(da.headers.get('Content-Type') === 'application/json'){
-                const json = (await da.json())
+                const json = JSON.parse(await getDaText())
                 if(json?.warning){
                     if(!seenWarnings.includes(json.warning)){
                         seenWarnings.push(json.warning)
@@ -63,8 +62,10 @@ export class AccountStorage{
                     }
                 }
                 if(json?.reloadSession){
-                    alertWait(language.reloadSession)
-                    location.reload()
+                    alertNormalWait(language.activeTabChange).then(() => {
+                        location.reload()
+                    })
+                    await sleep(100000000) // wait forever
                     return
                 }
             }
@@ -81,11 +82,14 @@ export class AccountStorage{
             }
         }
         if(da.status < 200 || da.status >= 300){
-            throw await da.text()
+            throw await getDaText()
         }
-        return await da.text()
+        if(key.startsWith('assets/')){
+            await localforage.setItem(key, new Uint8Array(value).buffer)
+        }
+        return await getDaText()
     }
-    async getItem(key:string):Promise<Buffer> {
+    async getItem(key:string, callback?:(status:number) => void):Promise<Buffer> {
         this.checkAuth()
         if(key.startsWith('assets/')){
             const k:ArrayBuffer = await localforage.getItem(key)
@@ -97,12 +101,11 @@ export class AccountStorage{
         const saveDate = await cachedForage.getItem(key + '__date') as number|undefined
         const perf = performance.now()
         while((!da) || da.status === 403){
-            da = await fetch(hubURL + '/api/account/read/' + Buffer.from(key ,'utf-8').toString('hex') + 
+            da = await fetchProtectedResource('/api/account/read/' + Buffer.from(key ,'utf-8').toString('hex') + 
                 (key.includes('database') ? ('|' + v4()) : ''), {
                 method: "GET",
                 headers: {
                     'x-risu-key': key,
-                    'x-risu-auth': this.auth,
                     'x-risu-save-date': (saveDate || 0).toString()
                 }
             })
@@ -112,11 +115,13 @@ export class AccountStorage{
             }
         }
         if(da.status === 303){
-            console.log(performance.now() - perf)
             const data = await da.json()
             if(data.match){
                 const c = Buffer.from(await cachedForage.getItem(key))
                 return c
+            }
+            else{
+                return null
             }
         }
 
@@ -126,17 +131,37 @@ export class AccountStorage{
         if(da.status === 204){
             return null
         }
-        const ab = await da.arrayBuffer()
         if(key.startsWith('assets/')){
+            const ab = await da.arrayBuffer()
             await localforage.setItem(key, ab)
+            return Buffer.from(ab)
         }
-        return Buffer.from(ab)
+        if(!callback){
+            const ab = await da.arrayBuffer()
+            return Buffer.from(ab)
+        }
+        const size = parseInt(da.headers.get('x-body-size'))
+        const appendable = new Uint8Array(size)
+        const reader = da.body.getReader()
+
+        let i = 0
+        while(true){
+            const {done, value} = await reader.read()
+            if(done){
+                break
+            }
+            appendable.set(value, i)
+            i += value.length
+            callback(i/size)
+        }
+
+        return Buffer.from(appendable)
     }
-    async keys():Promise<string[]>{
+    keys():string[]{
         let db = getDatabase()
-        return getUnpargeables(db, 'pure')
+        return getUncleanables(db, 'pure')
     }
-    async removeItem(key:string){
+    removeItem(key:string){
         throw "Error: You cannot remove data in account. report this to dev if you found this."
     }
 
@@ -144,9 +169,11 @@ export class AccountStorage{
         const db = getDatabase()
         this.auth = db?.account?.token
         if(!this.auth){
-            db.account = JSON.parse(localStorage.getItem("fallbackRisuToken"))
-            this.auth = db?.account?.token
-            db.account.useSync = true
+            try {
+                db.account = JSON.parse(localStorage.getItem("fallbackRisuToken"))
+                this.auth = db?.account?.token
+                db.account.useSync = true
+            } catch (error) {}
         }
     }
 

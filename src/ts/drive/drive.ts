@@ -1,6 +1,7 @@
 import { alertError, alertInput, alertNormal, alertSelect, alertStore } from "../alert";
 import { getDatabase, type Database } from "../storage/database.svelte";
-import { forageStorage, getUnpargeables, isTauri, openURL } from "../globalApi.svelte";
+import { forageStorage, getUncleanables, openURL } from "../globalApi.svelte";
+import { isTauri } from "src/ts/platform"
 import { BaseDirectory, exists, readFile, readDir, writeFile } from "@tauri-apps/plugin-fs";
 import { language } from "../../lang";
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -57,7 +58,7 @@ export async function checkDriverInit() {
         const code = loc.get('code')
     
         if(code){
-            const res = await fetch(`/drive?code=${encodeURIComponent(code)}`)
+            const res = await fetch(hubURL + `/drive/token?code=${encodeURIComponent(code)}`)
             if(res.status >= 200 && res.status < 300){
                 const json:{
                     access_token:string,
@@ -85,7 +86,7 @@ export async function checkDriverInit() {
             }
             else{
                 alertError(await res.text())
-                location.search = ''
+                // location.search = ''
             }
             return true
         }
@@ -107,7 +108,7 @@ let lastSaved:number = parseInt(localStorage.getItem('risu_lastsaved') ?? '-1')
 let BackupDb:Database = null
 
 
-export async function syncDrive() {
+export function syncDrive() {
     BackupDb = safeStructuredClone(getDatabase())
     return
 }
@@ -118,19 +119,6 @@ async function backupDrive(ACCESS_TOKEN:string) {
         type: "wait",
         msg: "Uploading Backup..."
     })
-
-    //check backup data is corrupted
-    const corrupted = await fetch(hubURL + '/backupcheck', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(getDatabase()),
-    })
-    if(corrupted.status === 400){
-        alertError('Failed, Backup data is corrupted')
-        return
-    }
 
     const files:DriveFile[] = await getFilesInFolder(ACCESS_TOKEN)
 
@@ -294,7 +282,7 @@ async function loadDrive(ACCESS_TOKEN:string, mode: 'backup'|'sync'):Promise<voi
         const db:Database = mode === 'backup' ? await getDbFromList() : JSON.parse(Buffer.from(await getFileData(ACCESS_TOKEN, dbs[0][0].id)).toString('utf-8'))
         lastSaved = Date.now()
         localStorage.setItem('risu_lastsaved', `${lastSaved}`)
-        const requiredImages = (getUnpargeables(db))
+        const requiredImages = (getUncleanables(db))
         let ind = 0;
         let errorLogs:string[] = []
         for(const images of requiredImages){
@@ -418,7 +406,7 @@ async function createFileInFolder(accessToken:string, fileName:string, content:U
       "metadata",
       new Blob([JSON.stringify(metadata)], { type: "application/json" })
     );
-    body.append("file", new Blob([content], { type: mimeType }));
+    body.append("file", new Blob([content as any], { type: mimeType }));
   
     const response = await fetch(
       "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",

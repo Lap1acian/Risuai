@@ -1,12 +1,11 @@
-import { merge } from "lodash";
+import merge from "lodash/merge";
 import { languageChinese } from "./cn";
 import { languageGerman } from "./de";
 import { languageEnglish } from "./en";
 import { languageKorean } from "./ko";
-import { LanguageVietnamese } from "./vi";
+import { languageVietnamese } from "./vi";
 import { languageChineseTraditional } from "./zh-Hant";
 import { languageSpanish } from "./es";
-import { googleBuild } from "src/ts/globalApi.svelte";
 
 export let language:typeof languageEnglish = languageEnglish
 
@@ -22,7 +21,7 @@ export function changeLanguage(lang:string){
         language = merge(safeStructuredClone(languageEnglish), languageKorean)
     }
     else if(lang === 'vi'){
-        language = merge(safeStructuredClone(languageEnglish), LanguageVietnamese)
+        language = merge(safeStructuredClone(languageEnglish), languageVietnamese)
     }
     else if(lang === 'zh-Hant'){
         language = merge(safeStructuredClone(languageEnglish), languageChineseTraditional)
@@ -32,12 +31,5 @@ export function changeLanguage(lang:string){
     }
     else{
         language = languageEnglish
-    }
-
-    if(googleBuild){
-        language.jailbreakPrompt = "Togglable Prompt"
-        language.help.jailbreak = ''
-        language.help.toggleNsfw = ''
-        language.jailbreakToggle = 'Toggle Togglable Prompt'
     }
 }

@@ -2,10 +2,11 @@ import { getDatabase, setDatabase } from 'src/ts/storage/database.svelte';
 import { selectedCharID } from 'src/ts/stores.svelte';
 import { get } from 'svelte/store';
 import { doingChat, sendChat } from '../index.svelte';
-import { downloadFile, isTauri } from 'src/ts/globalApi.svelte';
+import { downloadFile } from 'src/ts/globalApi.svelte';
+import { isTauri } from "src/ts/platform"
 import { HypaProcesser } from '../memory/hypamemory';
-import { BufferToText as BufferToText, selectSingleFile, sleep } from 'src/ts/util';
-import { postInlayImage } from './image';
+import { BufferToText as BufferToText, selectMultipleFile } from 'src/ts/util';
+import { postInlayAsset } from './inlays';
 
 type sendFileArg = {
     file:string
@@ -124,7 +125,7 @@ async function sendPDFFile(arg:sendFileArg) {
         }
     }
     console.log(texts)
-    const hypa = new HypaProcesser('MiniLM')
+    const hypa = new HypaProcesser()
     hypa.addText(texts)
     const result = await hypa.similaritySearch(arg.query)
     let message = ''
@@ -142,7 +143,7 @@ async function sendTxtFile(arg:sendFileArg) {
     const lines = arg.file.split('\n').filter((a) => {
         return a !== ''
     })
-    const hypa = new HypaProcesser('MiniLM')
+    const hypa = new HypaProcesser()
     hypa.addText(lines)
     const result = await hypa.similaritySearch(arg.query)
     let message = ''
@@ -157,7 +158,7 @@ async function sendTxtFile(arg:sendFileArg) {
 }
 
 async function sendXMLFile(arg:sendFileArg) {
-    const hypa = new HypaProcesser('MiniLM')
+    const hypa = new HypaProcesser()
     let nodeTexts:string[] = []
     const parser = new DOMParser();
     const xmlDoc = parser.parseFromString(arg.file, "text/xml");
@@ -178,11 +179,11 @@ async function sendXMLFile(arg:sendFileArg) {
     return Buffer.from(`<File>\n${message}\n</File>\n`).toString('base64')    
 }
 
-type postFileResult = postFileResultImage | postFileResultVoid | postFileResultText
+type postFileResult = postFileResultAsset | postFileResultVoid | postFileResultText
 
-type postFileResultImage = {
+type postFileResultAsset = {
     data: string,
-    type: 'image',
+    type: 'asset',
 }
 
 type postFileResultVoid = {
@@ -194,76 +195,124 @@ type postFileResultText = {
     type: 'text',
     name: string
 }
-export async function postChatFile(query:string):Promise<postFileResult>{
-    const file = await selectSingleFile([
+export async function postChatFile(query:string|{
+    name:string,
+    data:Uint8Array
+}):Promise<postFileResult[]>{
+    const files = typeof(query) === 'string' ? (await selectMultipleFile([
         //image format
         'jpg',
         'jpeg',
         'png',
         'webp',
+        'gif',
+        'avif',
+
+        //audio format
+        'wav',
+        'mp3',
+        'ogg',
+        'flac',
+
+        //video format
+        'mp4',
+        'webm',
+        'mpeg',
+        'avi',
+
+        //other format
         'po',
         // 'pdf',
         'txt'
-    ])
+    ])) : [query]
 
-    if(!file){
+    if(!files){
         return null
     }
 
-    const extention = file.name.split('.').at(-1)
-    console.log(extention)
+    const xquery = typeof(query) === 'string' ? query : ''
+    const results: postFileResult[] = []
 
-    switch(extention){
-        case 'po':{
-            await sendPofile({
-                file: BufferToText(file.data),
-                query: query
-            })
-            return {
-                type: 'void'
-            }
-        }
-        case 'pdf':{
-            return {
-                type: 'text',
-                data: await sendPDFFile({
+    for(const file of files){
+        const extention = file.name.split('.').at(-1)
+        console.log(extention)
+
+        switch(extention){
+            case 'po':{
+                await sendPofile({
                     file: BufferToText(file.data),
-                    query: query
-                }),
-                name: file.name
+                    query: xquery
+                })
+                results.push({
+                    type: 'void'
+                })
+                break
             }
-        }
-        case 'xml':{
-            return {
-                type: 'text',
-                data: await sendXMLFile({
-                    file: BufferToText(file.data),
-                    query: query
-                }),
-                name: file.name
+            case 'pdf':{
+                results.push({
+                    type: 'text',
+                    data: await sendPDFFile({
+                        file: BufferToText(file.data),
+                        query: xquery
+                    }),
+                    name: file.name
+                })
+                break
             }
-        }
-        case 'jpg':
-        case 'jpeg':
-        case 'png':
-        case 'webp':{
-            const postData = await postInlayImage(file)
-            return {
-                data: postData,
-                type: 'image'
+            case 'xml':{
+                results.push({
+                    type: 'text',
+                    data: await sendXMLFile({
+                        file: BufferToText(file.data),
+                        query: xquery
+                    }),
+                    name: file.name
+                })
+                break
             }
-        }
-        case 'txt':{
-            return {
-                type: 'text',
-                data: await sendTxtFile({
-                    file: BufferToText(file.data),
-                    query: query
-                }),
-                name: file.name
+
+            //image format
+            case 'jpg':
+            case 'jpeg':
+            case 'png':
+            case 'webp':
+            case 'gif':
+            case 'avif':
+
+            //audio format
+            case 'wav':
+            case 'mp3':
+            case 'ogg':
+            case 'flac':
+
+            //video format
+            case 'mp4':
+            case 'webm':
+            case 'mpeg':
+            case 'avi':{
+                const postData = await postInlayAsset(file)
+                if(!postData){
+                    continue
+                }
+                results.push({
+                    data: postData,
+                    type: 'asset'
+                })
+                break
+            }
+            case 'txt':{
+                results.push({
+                    type: 'text',
+                    data: await sendTxtFile({
+                        file: BufferToText(file.data),
+                        query: xquery
+                    }),
+                    name: file.name
+                })
+                break
             }
         }
     }
 
-    return 
+    return results
 }

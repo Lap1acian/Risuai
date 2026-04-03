@@ -1,14 +1,18 @@
 import { language } from "src/lang"
-import { alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore } from "../alert"
+import { alertClear, alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore, alertWait } from "../alert"
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
-import { AppendableBuffer, downloadFile, isNodeServer, isTauri, readImage, saveAsset } from "../globalApi.svelte"
+import { AppendableBuffer, downloadFile, forageStorage, readImage, saveAsset } from "../globalApi.svelte"
 import { selectSingleFile, sleep } from "../util"
 import { v4 } from "uuid"
 import { convertExternalLorebook } from "./lorebook.svelte"
-import { decodeRPack, encodeRPack } from "../rpack/rpack_bg"
-import { convertImage } from "../parser.svelte"
-import { Capacitor } from "@capacitor/core"
-import { HideIconStore, moduleBackgroundEmbedding } from "../stores.svelte"
+import { compressImage } from '../media'
+import { decodeRPack, encodeRPack } from "../rpack/rpack_js"
+import { HideIconStore, moduleBackgroundEmbedding, ReloadGUIPointer } from "../stores.svelte"
+import {get} from "svelte/store"
+
+export interface MCPModule{
+    url: string
+}
 
 export interface RisuModule{
     name: string
@@ -23,6 +27,8 @@ export interface RisuModule{
     backgroundEmbedding?:string
     assets?:[string,string,string][]
     namespace?:string
+    customModuleToggle?:string
+    mcp?:MCPModule
 }
 
 export async function exportModule(module:RisuModule, arg:{
@@ -72,7 +78,7 @@ export async function exportModule(module:RisuModule, arg:{
         if(!rData){
             rData = new Uint8Array(0) //blank buffer
         }
-        let encoded = await encodeRPack(Buffer.from(await convertImage(rData)))
+        let encoded = await encodeRPack(Buffer.from(await compressImage(rData)))
         writeLength(encoded.length)
         apb.append(encoded)
     }
@@ -134,6 +140,54 @@ export async function readModule(buf:Buffer):Promise<RisuModule> {
 
     let module = main.module
 
+    const maxConcurrentAssetSaves = 10
+    const retryDelayMs = 5000
+    const maxRetries = 3
+    const totalAssets = module.assets?.length ?? 0
+    let completed = 0
+
+    type AssetTask = {
+        index: number
+        data: Uint8Array
+    }
+
+    const runAssetTasks = async (tasks: AssetTask[]) => {
+        if (tasks.length === 0) {
+            return []
+        }
+        const inFlight = new Set<Promise<void>>()
+        const failed: AssetTask[] = []
+        const runTask = (task: AssetTask) => {
+            const promise = (async () => {
+                try {
+                    const decoded = await decodeRPack(task.data)
+                    if (!module.assets?.[task.index]) {
+                        throw new Error(`Missing asset metadata for index ${task.index}`)
+                    }
+                    module.assets[task.index][1] = await saveAsset(decoded)
+                    completed += 1
+                } catch (error) {
+                    failed.push(task)
+                } finally {
+                    alertWait(`Loading... (Adding Assets ${completed} / ${totalAssets})`)
+                }
+            })()
+            inFlight.add(promise)
+            promise.finally(() => inFlight.delete(promise))
+        }
+
+        for (const task of tasks) {
+            while (inFlight.size >= maxConcurrentAssetSaves) {
+                await Promise.race(inFlight)
+            }
+            runTask(task)
+        }
+
+        await Promise.all(inFlight)
+        return failed
+    }
+
+    const tasks: AssetTask[] = []
     let i = 0
     while(true){
         const mark = readByte()
@@ -146,20 +200,27 @@ export async function readModule(buf:Buffer):Promise<RisuModule> {
         }
         const len = readLength()
         const data = readData(len)
-        module.assets[i][1] = await saveAsset(Buffer.from(await decodeRPack(data)))
-        alertStore.set({
-            type: 'wait',
-            msg: `Loading... (Adding Assets ${i} / ${module.assets.length})`
+        tasks.push({
+            index: i,
+            data
         })
-        if(!isTauri && !Capacitor.isNativePlatform() &&!isNodeServer){
-            await sleep(100)
-        }
         i++
     }
-    alertStore.set({
-        type: 'none',
-        msg: ''
-    })
+
+    try {
+        let failed = await runAssetTasks(tasks)
+        let retryCount = 0
+        while (failed.length > 0 && retryCount < maxRetries) {
+            await sleep(retryDelayMs)
+            retryCount += 1
+            failed = await runAssetTasks(failed)
+        }
+        if (failed.length > 0) {
+            throw new Error(`Failed to save ${failed.length} assets`)
+        }
+    } finally {
+        alertClear()
+    }
 
     module.id = v4()
     return module
@@ -178,11 +239,11 @@ export async function importModule(){
             const module = await readModule(buf)
             db.modules.push(module)
             setDatabase(db)
-            return   
         } catch (error) {
             console.error(error)
             alertError(language.errors.noData)
         }
+        return
     }
     try {
         const importData = JSON.parse(Buffer.from(fileData).toString())
@@ -206,7 +267,9 @@ export async function importModule(){
             setDatabase(db)
             return
         }
-        if(importData.type === 'risu' && importData.data){
+        // importData.type === 'risu' in conflict with HypaV3 preset exports
+        // difference: record vs. array
+        if(importData.type === 'risu' && importData.data && Array.isArray(importData.data)){
             const lores:loreBook[] = importData.data
             const importModule = {
                 name: importData.name || 'Imported Lorebook',
@@ -243,8 +306,10 @@ export async function importModule(){
             return
         }
     } catch (error) {
-        alertNormal(language.errors.noData)
+        console.error(error)
     }
+
+    alertNormal(language.errors.noData)
 }
 
 function getModuleById(id:string){
@@ -258,25 +323,39 @@ function getModuleById(id:string){
 }
 
 function getModuleByIds(ids:string[]){
-    let modules:RisuModule[] = []
     const db = getDatabase()
-    for(let i=0;i<ids.length;i++){
-        const module = db.modules.find((m) => m.id === ids[i] || (m.namespace === ids[i] && m.namespace))
-        if(module){
-            modules.push(module)
+    const idSet = new Set(ids)
+    const modules = db.modules.filter(m => 
+        idSet.has(m.id) || (m.namespace && idSet.has(m.namespace))
+    )
+    return deduplicateModuleById(modules)
+}
+
+function deduplicateModuleById(modules:RisuModule[]){
+    let ids:string[] = []
+    let newModules:RisuModule[] = []
+    for(let i=0;i<modules.length;i++){
+        if(ids.includes(modules[i].id)){
+            continue
         }
+        ids.push(modules[i].id)
+        newModules.push(modules[i])
     }
-    return modules
+    return newModules
 }
 
 let lastModules = ''
 let lastModuleData:RisuModule[] = []
 export function getModules(){
     const currentChat = getCurrentChat()
+    const character = getCurrentCharacter()
     const db = getDatabase()
     let ids = db.enabledModules ?? []
     if (currentChat){
         ids = ids.concat(currentChat.modules ?? [])
+    }
+    if(character && character.modules){
+        ids = ids.concat(character.modules)
     }
     if(db.moduleIntergration){
         const intList = db.moduleIntergration.split(',').map((s) => s.trim())
@@ -355,6 +434,26 @@ export function getModuleRegexScripts() {
     return customscripts
 }
 
+export function getModuleToggles() {
+    const modules = getModules()
+    let costomModuleToggles: string = ''
+    for (const module of modules) {
+        if(!module){
+            continue
+        }
+        if (module.customModuleToggle) {
+            costomModuleToggles += '\n' + module.customModuleToggle + '\n'
+        }
+    }
+    return costomModuleToggles
+}
+
+export function getModuleMcps() {
+    const modules = getModules()
+
+    return modules.map((v) => v.mcp?.url).filter((v) => v)
+}
+
 export async function applyModule() {
     const sel = await alertModuleSelect()
     if (!sel) {
@@ -395,19 +494,14 @@ export async function applyModule() {
     alertNormal(language.successApplyModule)
 }
 
-let lastGlobalEnabledModules: string[] = []
-let lastChatEnabledModules: string[] = []
-let characterHideIcon = false
+let lastModuleIds:string = ''
 
 export function moduleUpdate(){
-    if(!Array.isArray(lastGlobalEnabledModules)){
-        lastGlobalEnabledModules = []
-    }
-    if(!Array.isArray(lastChatEnabledModules)){
-        lastChatEnabledModules = []
-    }
+
 
     const m = getModules()
+
+    const ids = m.map((m) => m.id).join('-')
     
     let moduleHideIcon = false
     let backgroundEmbedding = ''
@@ -427,5 +521,15 @@ export function moduleUpdate(){
     if(backgroundEmbedding){
         moduleBackgroundEmbedding.set(backgroundEmbedding)
     }
-    HideIconStore.set(characterHideIcon || moduleHideIcon)
+    HideIconStore.set(getCurrentCharacter()?.hideChatIcon || moduleHideIcon)
+
+    if(lastModuleIds !== ids){
+        ReloadGUIPointer.set(get(ReloadGUIPointer) + 1)
+        lastModuleIds = ids
+    }
+}
+
+export function refreshModules(){
+    lastModules = ''
+    lastModuleData = []
 }

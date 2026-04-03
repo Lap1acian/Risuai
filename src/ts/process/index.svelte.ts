@@ -1,13 +1,14 @@
 import { get, writable } from "svelte/store";
-import { type character, type MessageGenerationInfo, type Chat } from "../storage/database.svelte";
+import { type character, type MessageGenerationInfo, type Chat, type MessagePresetInfo, changeToPreset, setCurrentChat, type Message } from "../storage/database.svelte";
 import { DBState } from '../stores.svelte';
 import { CharEmotion, selectedCharID } from "../stores.svelte";
 import { ChatTokenizer, tokenize, tokenizeNum } from "../tokenizer";
 import { language } from "../../lang";
-import { alertError } from "../alert";
+import { alertError, alertToast } from "../alert";
+import { parseChatML } from "../parser/chatML";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
-import { findCharacterbyId, getAuthorNoteDefaultText, getPersonaPrompt, getUserName, isLastCharPunctuation, trimUntilPunctuation } from "../util";
-import { requestChatData } from "./request";
+import { findCharacterbyId, getAuthorNoteDefaultText, getPersonaPrompt, getUserName, isLastCharPunctuation, trimUntilPunctuation, parseToggleSyntax, prebuiltAssetCommand } from "../util";
+import { requestChatData } from "./request/request";
 import { stableDiff } from "./stableDiff";
 import { processScript, processScriptFull, risuChatParser } from "./scripts";
 import { exampleMessage } from "./exampleMessages";
@@ -18,16 +19,19 @@ import { groupOrder } from "./group";
 import { runTrigger } from "./triggers";
 import { HypaProcesser } from "./memory/hypamemory";
 import { additionalInformations } from "./embedding/addinfo";
-import { getInlayImage, supportsInlayImage } from "./files/image";
+import { getInlayAsset } from "./files/inlays";
 import { getGenerationModelString } from "./models/modelString";
 import { connectionOpen, peerRevertChat, peerSafeCheck, peerSync } from "../sync/multiuser";
 import { runInlayScreen } from "./inlayScreen";
-import { runCharacterJS } from "../plugins/embedscript";
 import { addRerolls } from "./prereroll";
 import { runImageEmbedding } from "./transformers";
 import { hanuraiMemory } from "./memory/hanuraiMemory";
 import { hypaMemoryV2 } from "./memory/hypav2";
-import { runLuaEditTrigger } from "./lua";
+import { runLuaEditTrigger } from "./scriptings";
+import { getModelInfo, LLMFlags } from "../model/modellist";
+import { hypaMemoryV3 } from "./memory/hypav3";
+import { getModuleAssets, getModuleToggles } from "./modules";
+import { readImage } from "../globalApi.svelte";
 
 export interface OpenAIChat{
     role: 'system'|'user'|'assistant'|'function'
@@ -37,26 +41,28 @@ export interface OpenAIChat{
     removable?:boolean
     attr?:string[]
     multimodals?: MultiModal[]
+    thoughts?: string[]
+    cachePoint?: boolean
 }
 
 export interface MultiModal{
-    type:'image'|'video'
+    type:'image'|'video'|'audio'|'signature'
     base64:string,
     height?:number,
     width?:number
 }
 
-export interface OpenAIChatFull extends OpenAIChat{
-    function_call?: {
-        name: string
-        arguments:string
-    }
+export interface requestTokenPart{
+    name:string
+    tokens:number
 }
 
 export const doingChat = writable(false)
 export const chatProcessStage = writable(0)
 export const abortChat = writable(false)
+export let requestTokenParts:{[key:string]:requestTokenPart[]} = {}
 export let previewFormated:OpenAIChat[] = []
+export let previewBody:string = ''
 
 export async function sendChat(chatProcessIndex = -1,arg:{
     chatAdditonalTokens?:number,
@@ -64,10 +70,29 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     continue?:boolean,
     usedContinueTokens?:number,
     preview?:boolean
+    previewPrompt?:boolean
 } = {}):Promise<boolean> {
 
     chatProcessStage.set(0)
     const abortSignal = arg.signal ?? (new AbortController()).signal
+    
+    // NOTE: `throwError()` can be called before these are populated (e.g. HypaV3 early validation errors).
+    // Keep them declared up-front to avoid TDZ ReferenceErrors in production builds.
+    let selectedChar = -1
+    let selectedChat = -1
+    let currentChar:character
+    let generationInfo:MessageGenerationInfo|undefined = undefined
+
+    const stageTimings = {
+        stage1Start: 0,
+        stage2Start: 0,
+        stage3Start: 0,
+        stage4Start: 0,
+        stage1Duration: 0,
+        stage2Duration: 0,
+        stage3Duration: 0,
+        stage4Duration: 0
+    }
 
     let isAborted = false
     let findCharCache:{[key:string]:character} = {}
@@ -99,6 +124,59 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         return data.trim()
     }
 
+    function throwError(error:string){
+        if(!DBState?.db?.inlayErrorResponse){
+            alertError(error)
+            return
+        }
+
+        try{
+            const db = DBState.db
+
+            // Prefer already-resolved selection, but fall back to current store/db pointers.
+            const sc = selectedChar >= 0 ? selectedChar : get(selectedCharID)
+            const charRoom = db.characters?.[sc]
+            if(!charRoom){
+                alertError(error)
+                return
+            }
+            const st = selectedChat >= 0 ? selectedChat : charRoom.chatPage
+            const chatRoom = charRoom.chats?.[st]
+            if(!chatRoom || !Array.isArray(chatRoom.message)){
+                alertError(error)
+                return
+            }
+
+            const messages = chatRoom.message
+            const last = messages[messages.length - 1]
+            const suffix = `\n\`\`\`risuerror\n${error}\n\`\`\``
+
+            if(last?.role === 'char'){
+                last.data += suffix
+                return
+            }
+
+            const m:Message = {
+                role: 'char',
+                data: `\`\`\`risuerror\n${error}\n\`\`\``,
+                time: Date.now(),
+            }
+            if(currentChar?.chaId){
+                m.saying = currentChar.chaId
+            }
+            if(generationInfo){
+                m.generationInfo = generationInfo
+            }
+            messages.push(m)
+            return
+        }
+        catch(e){
+            console.error(e)
+            alertError(error)
+            return
+        }
+    }
+
     let isDoing = get(doingChat)
 
     if(isDoing){
@@ -108,13 +186,30 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     }
     doingChat.set(true)
 
+    if(chatProcessIndex === -1 && DBState.db.presetChain){
+        const names = DBState.db.presetChain.split(',').map((v) => v.trim())
+        const randomSelect = Math.floor(Math.random() * names.length)
+        const ele = names[randomSelect]
+
+        const findId = DBState.db.botPresets.findIndex((v) => {
+            return v.name === ele
+        })
+
+        if(findId === -1){
+            alertToast(`Cannot find preset: ${ele}`)
+        }
+        else{
+            changeToPreset(findId, true)
+        }
+    }
+
     if(connectionOpen){
         chatProcessStage.set(4)
         const peerSafe = await peerSafeCheck()
         if(!peerSafe){
             peerRevertChat()
             doingChat.set(false)
-            alertError(language.otherUserRequesting)
+            throwError(language.otherUserRequesting)
             return false
         }
         await peerSync()
@@ -122,17 +217,41 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     }
 
     DBState.db.statics.messages += 1
-    let selectedChar = get(selectedCharID)
+    selectedChar = get(selectedCharID)
     const nowChatroom = DBState.db.characters[selectedChar]
     nowChatroom.lastInteraction = Date.now()
-    let selectedChat = nowChatroom.chatPage
+    selectedChat = nowChatroom.chatPage
     nowChatroom.chats[nowChatroom.chatPage].message = nowChatroom.chats[nowChatroom.chatPage].message.map((v) => {
         v.chatId = v.chatId ?? v4()
         return v
     })
     
+    let promptInfo: MessagePresetInfo = {}
+    let initialPresetNameForPromptInfo = null
+    let initialPromptTogglesForPromptInfo: {
+        key: string,
+        value: string,
+    }[] = []
+    if(DBState.db.promptInfoInsideChat){
+        initialPresetNameForPromptInfo = DBState.db.botPresets[DBState.db.botPresetsId]?.name ?? ''
+        initialPromptTogglesForPromptInfo = parseToggleSyntax(DBState.db.customPromptTemplateToggle + getModuleToggles())
+            .flatMap(toggle => {
+                const raw = DBState.db.globalChatVariables[`toggle_${toggle.key}`]
+                if (toggle.type === 'select' || toggle.type === 'text') {
+                    return [{ key: toggle.value, value: toggle.options[raw] }];
+                }
+                if (raw === '1') {
+                    return [{ key: toggle.value, value: 'ON' }];
+                }
+                return [];
+            })
 
-    let currentChar:character
+        promptInfo = {
+            promptName: initialPresetNameForPromptInfo,
+            promptToggles: initialPromptTogglesForPromptInfo,
+        }
+    }
+
     let caculatedChatTokens = 0
     if(DBState.db.aiModel.startsWith('gpt')){
         caculatedChatTokens += 5
@@ -178,7 +297,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         else{
             currentChar = findCharacterbyIdwithCache(nowChatroom.characters[chatProcessIndex])
             if(!currentChar){
-                alertError(`cannot find character: ${nowChatroom.characters[chatProcessIndex]}`)
+                throwError(`cannot find character: ${nowChatroom.characters[chatProcessIndex]}`)
                 return false
             }
         }
@@ -193,29 +312,8 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     nowChatroom.chats[selectedChat] = currentChat
     let maxContextTokens = DBState.db.maxContext
 
-    if(DBState.db.aiModel === 'gpt35'){
-        if(maxContextTokens > 4000){
-            maxContextTokens = 4000
-        }
-    }
-    if(DBState.db.aiModel === 'gpt35_16k' || DBState.db.aiModel === 'gpt35_16k_0613'){
-        if(maxContextTokens > 16000){
-            maxContextTokens = 16000
-        }
-    }
-    if(DBState.db.aiModel === 'gpt4'){
-        if(maxContextTokens > 8000){
-            maxContextTokens = 8000
-        }
-    }
-    if(DBState.db.aiModel === 'deepai'){
-        if(maxContextTokens > 3000){
-            maxContextTokens = 3000
-        }
-    }
-
-
     chatProcessStage.set(1)
+    stageTimings.stage1Start = Date.now()
     let unformated = {
         'main':([] as OpenAIChat[]),
         'jailbreak':([] as OpenAIChat[]),
@@ -362,7 +460,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
     const lorepmt = await loadLoreBookV3Prompt()
     const normalActives = lorepmt.actives.filter(v => {
-        return v.pos === ''
+        return v.pos === '' && v.inject === null
     })
     console.log(normalActives)
 
@@ -426,6 +524,16 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     const postEverythingAssistantLorebooks = lorepmt.actives.filter(v => {
         return v.pos === 'depth' && v.depth === 0 && v.role === 'assistant'
     })
+
+    const injectionLorebooks = lorepmt.actives.filter(v => {
+        return v.inject && !v.inject.lore
+    })
+
+    const injectionLorePosSet = new Set<string>()
+    for(const lorebook of injectionLorebooks){
+        injectionLorePosSet.add(lorebook.inject.location)
+    }
+    
     for(const lorebook of postEverythingAssistantLorebooks){
         unformated.postEverything.push({
             role: lorebook.role,
@@ -441,18 +549,42 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     currentTokens += 50
     
     const positionRegex = /{{position::(.+?)}}/g
-    const positionParser = (text:string) => {
-        return text.replace(positionRegex, (match, p1) => {
-            const MatchingLorebooks = lorepmt.actives.filter(v => {
-                return v.pos === ('pt_' + p1)
+    const positionParser = (text:string, loc:string) => {
+        console.log(injectionLorePosSet)
+        if(injectionLorePosSet.has(loc)){
+            const matchings = injectionLorebooks.filter(v => {
+                return v.inject.location === loc
             })
-
-            return MatchingLorebooks.map(v => {
-                return v.prompt
-            }).join('\n')
+            for(const lore of matchings){
+                switch(lore.inject.operation){
+                    case 'append':{
+                        text += ' ' + lore.prompt
+                        break
+                    }
+                    case 'prepend':{
+                        text = lore.prompt + ' ' + text
+                        break
+                    }
+                    case 'replace':{
+                        text = text.replace(lore.inject.param, lore.prompt)
+                        break
+                    }
+                }
+            }
+        }
+        return text.replace(positionRegex, (match, p1) => {
+            const posMatch = 'pt_' + p1
+            const matchingPrompts: string[] = []
+            for (const v of lorepmt.actives) {
+                if (v.pos === posMatch) {
+                    matchingPrompts.push(v.prompt)
+                }
+            }
+            return matchingPrompts.join('\n')
         })
     }
 
+    let hasCachePoint = false
     if(promptTemplate){
         const template = promptTemplate
 
@@ -469,7 +601,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     let pmt = safeStructuredClone(unformated.personaPrompt)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
                         }
                     }
 
@@ -480,7 +612,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     let pmt = safeStructuredClone(unformated.description)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
                         }
                     }
 
@@ -491,7 +623,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     let pmt = safeStructuredClone(unformated.authorNote)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat), {chara: currentChar}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
                         }
                     }
 
@@ -528,10 +660,18 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         "bot": "assistant"
                     } as const
 
-                    let content = positionParser(card.text)
+                    const posType = card.type === 'plain' ? card.type2 : card.type
+                    let content = positionParser(card.text, posType)
 
                     if(card.type2 === 'globalNote'){
-                        content = (risuChatParser(currentChar.replaceGlobalNote?.replaceAll('{{original}}', content) || content, {chara: currentChar, role: card.role}))
+                        if(currentChar.replaceGlobalNote){
+                            content = positionParser(currentChar.replaceGlobalNote, posType).replaceAll('{{original}}', content)
+                        }
+                        
+                        if(currentChar.prebuiltAssetCommand && !card.text.includes('{{//@customimageinstruction}}')){
+                            content += prebuiltAssetCommand
+                        }
+                        content = (risuChatParser(content, {chara: currentChar, role: card.role}))
                     }
                     else if(card.type2 === 'main'){
                         content = (risuChatParser(content, {chara: currentChar, role: card.role}))
@@ -546,6 +686,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     }
 
                     await tokenizeChatArray([prompt])
+                    break
+                }
+                case 'chatML':{
+                    let prompts = parseChatML(card.text)
+                    await tokenizeChatArray(prompts)
                     break
                 }
                 case 'chat':{
@@ -583,6 +728,10 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     supaMemoryCardUsed = true
                     break
                 }
+                case 'cache':{
+                    hasCachePoint = true
+                    break
+                }
             }
         }
     }
@@ -603,7 +752,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
     let chats:OpenAIChat[] = examples
 
-    if(!DBState.db.aiModel.startsWith('novelai')){
+    if(!DBState.db.aiModel.startsWith('novelai') || DBState.db?.promptSettings?.trimStartNewChat){
         chats.push({
             role: 'system',
             content: '[Start a new chat]',
@@ -611,7 +760,28 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         })
     }
 
-    if(nowChatroom.type !== 'group'){
+    
+    let msReseted = false
+    const makeMs = (currentChat:Chat) => {
+        let mss:Message[] = []
+        msReseted = false
+        for(let i=currentChat.message.length -1;i>=0;i--){
+            const d = currentChat.message[i]
+            if(d.disabled === true){
+                continue
+            }
+            if(d.disabled === 'allBefore'){
+                msReseted = true
+                break
+            }
+            mss.unshift(d)
+        }
+        return mss
+    }
+
+    let ms:Message[] = makeMs(currentChat)
+
+    if(nowChatroom.type !== 'group' && !msReseted){
         const firstMsg = currentChat.fmIndex === -1 ? nowChatroom.firstMessage : nowChatroom.alternateGreetings[currentChat.fmIndex]
 
         const chat:OpenAIChat = {
@@ -628,13 +798,14 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         chats.push(chat)
         currentTokens += await tokenizer.tokenizeChat(chat)
     }
-
-    let ms = currentChat.message
+    
+    console.log('Prepared messages for token calculation:', ms)
 
     const triggerResult = await runTrigger(currentChar, 'start', {chat: currentChat})
     if(triggerResult){
         currentChat = triggerResult.chat
-        ms = currentChat.message
+        setCurrentChat(currentChat)
+        ms = makeMs(currentChat)
         currentTokens += triggerResult.tokens
         if(triggerResult.stopSending){
             doingChat.set(false)
@@ -644,9 +815,9 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
     let index = 0
     for(const msg of ms){
-        let formatedChat = await processScript(nowChatroom,risuChatParser(msg.data, {chara: currentChar, role: msg.role}), 'editprocess', {
+        let formatedChat = (await processScriptFull(nowChatroom,risuChatParser(msg.data, {chara: currentChar, role: msg.role}), 'editprocess', index, {
             chatRole: msg.role,
-        })
+        })).data
         let name = ''
         if(msg.role === 'char'){
             if(msg.saying){
@@ -664,10 +835,19 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
         let inlays:string[] = []
         if(msg.role === 'char'){
-            formatedChat = formatedChat.replace(/{{inlay::(.+?)}}/g, '')
+            formatedChat = formatedChat.replace(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g, (
+                match: string,
+                p1: string,
+                p2: string
+            ) => {
+                if(p2 && p1 === 'inlayeddata'){
+                    inlays.push(p2)
+                }
+                return ''
+            })
         }
         else{
-            const inlayMatch = formatedChat.match(/{{inlay::(.+?)}}/g)
+            const inlayMatch = formatedChat.match(/{{(inlay|inlayed|inlayeddata)::(.+?)}}/g)
             if(inlayMatch){
                 for(const inlay of inlayMatch){
                     inlays.push(inlay)
@@ -676,12 +856,13 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
 
         let multimodal:MultiModal[] = []
+        const modelinfo = getModelInfo(DBState.db.aiModel)
         if(inlays.length > 0){
             for(const inlay of inlays){
-                const inlayName = inlay.replace('{{inlay::', '').replace('}}', '')
-                const inlayData = await getInlayImage(inlayName)
-                if(inlayData){
-                    if(supportsInlayImage()){
+                const inlayName = inlay.replace('{{inlayed::', '').replace('{{inlay::', '').replace('}}', '').replace('{{inlayeddata::', '')
+                const inlayData = await getInlayAsset(inlayName)
+                if(inlayData?.type === 'image'){
+                    if(modelinfo.flags.includes(LLMFlags.hasImageInput)){
                         multimodal.push({
                             type: 'image',
                             base64: inlayData.data,
@@ -693,6 +874,20 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         const captionResult = await runImageEmbedding(inlayData.data) 
                         formatedChat += `[${captionResult[0].generated_text}]`
                     }
+                }
+                if(inlayData?.type === 'video' || inlayData?.type === 'audio'){
+                    if(multimodal.length === 0){
+                        multimodal.push({
+                            type: inlayData.type,
+                            base64: inlayData.data
+                        })
+                    }
+                }
+                if(inlayData?.type === 'signature'){
+                    multimodal.push({
+                        type: 'signature',
+                        base64: inlayData.data
+                    })
                 }
                 formatedChat = formatedChat.replace(inlay, '')
             }
@@ -719,19 +914,51 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     break
             }
         }
-        if(usingPromptTemplate && DBState.db.promptSettings.maxThoughtTagDepth !== -1){
-            const depth = ms.length - index
-            if(depth >= DBState.db.promptSettings.maxThoughtTagDepth){
-                formatedChat = formatedChat.replace(/<Thoughts>(.+?)<\/Thoughts>/gm, '')
+        let thoughts:string[] = []
+        const maxThoughtDepth = DBState.db.promptSettings?.maxThoughtTagDepth ?? -1
+        formatedChat = formatedChat.replace(/<Thoughts>(.+)<\/Thoughts>/gms, (match, p1) => {
+            if(maxThoughtDepth === -1 || (maxThoughtDepth - ms.length) <= index){
+                thoughts.push(p1)
             }
-        }
+            return ''
+        })
+
+        const assetPromises:Promise<void>[] = []
+        formatedChat = formatedChat.replace(/\{\{asset_?prompt::(.+?)\}\}/gmsiu, (match, p1) => {
+            const moduleAssets = getModuleAssets()
+            const assets = (currentChar.additionalAssets ?? []).concat(moduleAssets)
+            const asset = assets.find(v => {
+                return v[0] === p1
+            })
+            if(asset){
+                assetPromises.push((async () => {
+                    const assetDataBuf = await readImage(asset[1])
+                    multimodal.push({
+                        type: "image",
+                        base64: `data:image/png;base64,${Buffer.from(assetDataBuf).toString('base64')}`
+                    })
+                })())
+            }
+            else if(p1 === 'icon'){
+                assetPromises.push((async () => {
+                    const assetDataBuf = await readImage(currentChar.image ?? '')
+                    multimodal.push({
+                        type: "image",
+                        base64: `data:image/png;base64,${Buffer.from(assetDataBuf).toString('base64')}`
+                    })
+                })())
+            }
+            return ''          
+        })
+        await Promise.all(assetPromises)
 
         const chat:OpenAIChat = {
             role: role,
             content: formatedChat,
             memo: msg.chatId,
             attr: attr,
-            multimodals: multimodal
+            multimodals: multimodal,
+            thoughts: thoughts
         }
         if(chat.multimodals.length === 0){
             delete chat.multimodals
@@ -754,8 +981,10 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         currentTokens += await tokenizer.tokenizeChat(chat)
     }
     
-    if(nowChatroom.supaMemory && (DBState.db.supaModelType !== 'none' || DBState.db.hanuraiEnable || DBState.db.hypav2)){
+    if(nowChatroom.supaMemory && (DBState.db.supaModelType !== 'none' || DBState.db.hanuraiEnable || DBState.db.hypav2 || DBState.db.hypaV3)){
+        stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
         chatProcessStage.set(2)
+        stageTimings.stage2Start = Date.now()
         if(DBState.db.hanuraiEnable){
             const hn = await hanuraiMemory(chats, {
                 currentTokens,
@@ -770,26 +999,49 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             chats = hn.chats
             currentTokens = hn.tokens
         }
-        else if(DBState.db.hypav2){ //HypaV2 support needs to be changed like this.
+        else if(DBState.db.hypav2){
+            console.log("Current chat's hypaV2 Data: ", currentChat.hypaV2Data)
             const sp = await hypaMemoryV2(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer)
-            console.log("All chats: ", chats)
             if(sp.error){
                 console.log(sp)
-                alertError(sp.error)
+                throwError(sp.error)
                 return false
             }
             chats = sp.chats
             currentTokens = sp.currentTokens
             currentChat.hypaV2Data = sp.memory ?? currentChat.hypaV2Data
             DBState.db.characters[selectedChar].chats[selectedChat].hypaV2Data = currentChat.hypaV2Data
-            console.log(currentChat.hypaV2Data)
+
+            currentChat = DBState.db.characters[selectedChar].chats[selectedChat];
+            console.log("[Expected to be updated] chat's HypaV2Data: ", currentChat.hypaV2Data)
+        }
+        else if(DBState.db.hypaV3){
+            console.log("Current chat's hypaV3 Data: ", currentChat.hypaV3Data)
+            const sp = await hypaMemoryV3(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer)
+            if(sp.error){
+                // Save new summary
+                if (sp.memory) {
+                    currentChat.hypaV3Data = sp.memory
+                    DBState.db.characters[selectedChar].chats[selectedChat].hypaV3Data = currentChat.hypaV3Data
+                }
+                console.log(sp)
+                throwError(sp.error)
+                return false
+            }
+            chats = sp.chats
+            currentTokens = sp.currentTokens
+            currentChat.hypaV3Data = sp.memory ?? currentChat.hypaV3Data
+            DBState.db.characters[selectedChar].chats[selectedChat].hypaV3Data = currentChat.hypaV3Data
+    
+            currentChat = DBState.db.characters[selectedChar].chats[selectedChat];
+            console.log("[Expected to be updated] chat's HypaV3Data: ", currentChat.hypaV3Data)
         }
         else{
             const sp = await supaMemory(chats, currentTokens, maxContextTokens, currentChat, nowChatroom, tokenizer, {
                 asHyper: DBState.db.hypaMemory
             })
             if(sp.error){
-                alertError(sp.error)
+                throwError(sp.error)
                 return false
             }
             chats = sp.chats
@@ -799,12 +1051,14 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             console.log(currentChat.supaMemoryData)
             currentChat.lastMemory = sp.lastId ?? currentChat.lastMemory;
         }
+        stageTimings.stage2Duration = Date.now() - stageTimings.stage2Start
         chatProcessStage.set(1)
     }
     else{
+        stageTimings.stage1Duration = Date.now() - stageTimings.stage1Start
         while(currentTokens > maxContextTokens){
             if(chats.length <= 1){
-                alertError(language.errors.toomuchtoken + "\n\nRequired Tokens: " + currentTokens)
+                throwError(language.errors.toomuchtoken + "\n\nRequired Tokens: " + currentTokens)
 
                 return false
             }
@@ -837,14 +1091,14 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             return {
                 role: 'system',
                 content: '',
-            } as const
+            } as OpenAIChat
         }
         else{
             v.content = `<Previous Conversation>${v.content}</Previous Conversation>`
         }
         return v
     }).filter((v) => {
-        return v.content !== ''
+        return v.content.trim() !== '' || (v.multimodals && v.multimodals.length > 0)
     })
 
     for(const depthPrompt of depthPrompts){
@@ -896,7 +1150,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
     function pushPrompts(cha:OpenAIChat[]){
         for(const chat of cha){
-            if(!chat.content.trim()){
+            if(!chat.content.trim() && !(chat.multimodals && chat.multimodals.length > 0)){
                 continue
             }
             if(!(DBState.db.aiModel.startsWith('gpt') || DBState.db.aiModel.startsWith('claude') || DBState.db.aiModel === 'openrouter' || DBState.db.aiModel === 'reverse_proxy')){
@@ -919,6 +1173,17 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
     }
 
+    let promptBodyformatedForChatStore: OpenAIChat[] = []
+    function pushPromptInfoBody(role: "function" | "system" | "user" | "assistant", fmt: string, promptBody: OpenAIChat[]) {
+        if(!fmt.trim()){
+            return
+        }
+        promptBody.push({
+            role: role,
+            content: risuChatParser(fmt),
+        })
+    }
+
     if(promptTemplate){
         const template = promptTemplate
 
@@ -928,7 +1193,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     let pmt = safeStructuredClone(unformated.personaPrompt)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+
+                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                                pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
+                            }
                         }
                     }
 
@@ -939,7 +1208,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     let pmt = safeStructuredClone(unformated.description)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+                            
+                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                                pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
+                            }
                         }
                     }
 
@@ -950,7 +1223,11 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     let pmt = safeStructuredClone(unformated.authorNote)
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
-                            pmt[i].content = risuChatParser(positionParser(card.innerFormat), {chara: currentChar}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
+                            pmt[i].content = risuChatParser(positionParser(card.innerFormat,card.type), {chara: currentChar}).replace('{{slot}}', pmt[i].content || card.defaultText || '')
+                            
+                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                                pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
+                            }
                         }
                     }
 
@@ -987,10 +1264,17 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         "bot": "assistant"
                     } as const
 
-                    let content = positionParser(card.text)
+                    const posType = card.type === 'plain' ? card.type2 : card.type
+                    let content = positionParser(card.text, posType)
 
                     if(card.type2 === 'globalNote'){
-                        content = (risuChatParser(currentChar.replaceGlobalNote?.replaceAll('{{original}}', content) || content, {chara:currentChar, role: card.role}))
+                        if(currentChar.replaceGlobalNote){
+                            content = positionParser(currentChar.replaceGlobalNote, posType).replaceAll('{{original}}', content)
+                        }
+                        if(currentChar.prebuiltAssetCommand && !card.text.includes('{{//@customimageinstruction}}')){
+                            content += prebuiltAssetCommand
+                        }
+                        content = (risuChatParser(content, {chara: currentChar, role: card.role}))
                     }
                     else if(card.type2 === 'main'){
                         content = (risuChatParser(content, {chara: currentChar, role: card.role}))
@@ -1004,7 +1288,16 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         content: content
                     }
 
+                    if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat && card.type2 !== 'globalNote'){
+                        pushPromptInfoBody(prompt.role, prompt.content, promptBodyformatedForChatStore)
+                    }
+
                     pushPrompts([prompt])
+                    break
+                }
+                case 'chatML':{
+                    let prompts = parseChatML(card.text)
+                    pushPrompts(prompts)
                     break
                 }
                 case 'chat':{
@@ -1036,6 +1329,21 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         chats = systemizeChat(chats)
                     }
                     pushPrompts(chats)
+
+                    if(DBState.db.automaticCachePoint && !hasCachePoint){
+                        let pointer = formated.length - 1
+                        let depthRemaining = 3
+                        while(pointer >= 0){
+                            if(depthRemaining === 0){
+                                break
+                            }
+                            if(formated[pointer].role === 'user'){
+                                formated[pointer].cachePoint = true
+                                depthRemaining--
+                            }
+                            pointer--
+                        }
+                    }
                     break
                 }
                 case 'memory':{
@@ -1043,10 +1351,30 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     if(card.innerFormat && pmt.length > 0){
                         for(let i=0;i<pmt.length;i++){
                             pmt[i].content = risuChatParser(card.innerFormat, {chara: currentChar}).replace('{{slot}}', pmt[i].content)
+
+                            if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+                                pushPromptInfoBody(pmt[i].role, card.innerFormat, promptBodyformatedForChatStore)
+                            }
                         }
                     }
 
                     pushPrompts(pmt)
+                    break
+                }
+                case 'cache':{
+                    let pointer = formated.length - 1
+                    let depthRemaining = card.depth
+                    while(pointer >= 0){
+                        if(depthRemaining === 0){
+                            break
+                        }
+                        if(formated[pointer].role === card.role || card.role === 'all'){
+                            formated[pointer].cachePoint = true
+                            depthRemaining--
+                        }
+                        pointer--
+                    }
+                    break
                 }
             }
         }
@@ -1064,6 +1392,13 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         return v
     })
 
+    if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+        promptBodyformatedForChatStore = promptBodyformatedForChatStore.map((v) => {
+            v.content = v.content.trim()
+            return v
+        })
+    }
+
 
     if(currentChar.depth_prompt && currentChar.depth_prompt.prompt && currentChar.depth_prompt.prompt.length > 0){
         //depth_prompt
@@ -1074,13 +1409,12 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         })
     }
 
-    formated = await runCharacterJS({
-        code: null,
-        mode: 'modifyRequestChat',
-        data: formated
-    })
-
     formated = await runLuaEditTrigger(currentChar, 'editRequest', formated)
+
+    if(DBState.db.promptInfoInsideChat && DBState.db.promptTextInfoInsideChat){
+        promptBodyformatedForChatStore = await runLuaEditTrigger(currentChar, 'editRequest', promptBodyformatedForChatStore)
+        promptInfo.promptText = promptBodyformatedForChatStore
+    }
 
     //token rechecking
     let inputTokens = 0
@@ -1093,7 +1427,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         let pointer = 0
         while(inputTokens > maxContextTokens){
             if(pointer >= formated.length){
-                alertError(language.errors.toomuchtoken + "\n\nAt token rechecking. Required Tokens: " + inputTokens)
+                throwError(language.errors.toomuchtoken + "\n\nAt token rechecking. Required Tokens: " + inputTokens)
                 return false
             }
             if(formated[pointer].removable){
@@ -1103,7 +1437,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             pointer++
         }
         formated = formated.filter((v) => {
-            return v.content !== ''
+            return v.content !== ''  || (v.multimodals && v.multimodals.length > 0)
         })
     }
 
@@ -1115,14 +1449,22 @@ export async function sendChat(chatProcessIndex = -1,arg:{
     const generationId = v4()
     const generationModel = getGenerationModelString()
 
-    const generationInfo:MessageGenerationInfo = {
+    generationInfo = {
         model: generationModel,
         generationId: generationId,
         inputTokens: inputTokens,
         outputTokens: outputTokens,
         maxContext: maxContextTokens,
+        stageTiming: {
+            stage1: stageTimings.stage1Duration,
+            stage2: stageTimings.stage2Duration,
+            stage3: 0,
+            stage4: 0
+        }
     }
+
     chatProcessStage.set(3)
+    stageTimings.stage3Start = Date.now()
     if(arg.preview){
         previewFormated = formated
         return true
@@ -1136,8 +1478,23 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         isGroupChat: nowChatroom.type === 'group',
         bias: {},
         continue: arg.continue,
-        chatId: generationId
+        chatId: generationId,
+        imageResponse: DBState.db.outputImageModal,
+        previewBody: arg.previewPrompt,
+        escape: nowChatroom.type === 'character' && nowChatroom.escapeOutput,
+        rememberToolUsage: DBState.db.rememberToolUsage,
     }, 'model', abortSignal)
+
+    console.log(req)
+    if(req.model){
+        generationInfo.model = getGenerationModelString(req.model)
+        console.log(generationInfo.model, req.model)
+    }
+
+    if(arg.previewPrompt && req.type === 'success'){
+        previewBody = req.result
+        return true
+    }
 
     let result = ''
     let emoChanged = false
@@ -1147,7 +1504,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         return false
     }
     if(req.type === 'fail'){
-        alertError(req.result)
+        throwError(req.result)
         return false
     }
     else if(req.type === 'streaming'){
@@ -1165,32 +1522,61 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                 saying: currentChar.chaId,
                 time: Date.now(),
                 generationInfo,
+                promptInfo,
+                chatId: generationId,
             })
         }
         DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = true
+        DBState.db.characters[selectedChar].reloadKeys += 1
         let lastResponseChunk:{[key:string]:string} = {}
-        while(abortSignal.aborted === false){
-            const readed = (await reader.read())
-            if(readed.value){
-                lastResponseChunk = readed.value
-                const firstChunkKey = Object.keys(lastResponseChunk)[0]
-                result = lastResponseChunk[firstChunkKey]
-                if(!result){
-                    result = ''
+        let streamAborted:boolean = abortSignal.aborted
+        const abortReader = () => {
+            streamAborted = true
+            void reader.cancel().catch(() => {})
+        }
+        abortSignal.addEventListener('abort', abortReader, { once: true })
+        try {
+            while(streamAborted === false){
+                let readed: ReadableStreamReadResult<{ [key: string]: string }>
+                try {
+                    readed = await reader.read()
                 }
-                if(DBState.db.removeIncompleteResponse){
-                    result = trimUntilPunctuation(result)
+                catch(error){
+                    if(abortSignal.aborted || streamAborted){
+                        streamAborted = true
+                        break
+                    }
+                    throw error
                 }
-                let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
-                DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
-                emoChanged = result2.emoChanged
-                DBState.db.characters[selectedChar].reloadKeys += 1
+                if(readed.value){
+                    lastResponseChunk = readed.value
+                    const firstChunkKey = Object.keys(lastResponseChunk)[0]
+                    result = lastResponseChunk[firstChunkKey]
+                    if(!result){
+                        result = ''
+                    }
+                    if(DBState.db.removeIncompleteResponse){
+                        result = trimUntilPunctuation(result)
+                    }
+                    let result2 = await processScriptFull(nowChatroom, reformatContent(prefix + result), 'editoutput', msgIndex)
+                    DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex].data = result2.data
+                    emoChanged = result2.emoChanged
+                    DBState.db.characters[selectedChar].reloadKeys += 1
+                }
+                if(readed.done){
+                    break
+                }
             }
-            if(readed.done){
-                DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = false
-                DBState.db.characters[selectedChar].reloadKeys += 1
-                break
-            }   
+        }
+        finally {
+            abortSignal.removeEventListener('abort', abortReader)
+            DBState.db.characters[selectedChar].chats[selectedChat].isStreaming = false
+            DBState.db.characters[selectedChar].reloadKeys += 1
+            void reader.cancel().catch(() => {})
+        }
+
+        if(streamAborted || abortSignal.aborted){
+            return false
         }
 
         addRerolls(generationId, Object.values(lastResponseChunk))
@@ -1244,7 +1630,9 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     data: result,
                     saying: currentChar.chaId,
                     time: Date.now(),
-                    generationInfo
+                    generationInfo,
+                    promptInfo,
+                    chatId: generationId,
                 }       
                 if(inlayResult.promise){
                     const p = await inlayResult.promise
@@ -1257,7 +1645,9 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                     data: result,
                     saying: currentChar.chaId,
                     time: Date.now(),
-                    generationInfo
+                    generationInfo,
+                    promptInfo,
+                    chatId: generationId,
                 })
                 const ind = DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1
                 if(inlayResult.promise){
@@ -1312,14 +1702,62 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         })
     }
 
+    const igp = risuChatParser(DBState.db.igpPrompt ?? "")
+
+    if(igp){
+        const igpFormated = parseChatML(igp)
+        const rq = await requestChatData({
+            formated: igpFormated,
+            bias: {}
+        },'emotion', abortSignal)
+
+        DBState.db.characters[selectedChar].chats[selectedChat].message[DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1].data += rq
+    }
+
+    stageTimings.stage3Duration = Date.now() - stageTimings.stage3Start
+
+    if(generationInfo.stageTiming) {
+        generationInfo.stageTiming.stage3 = stageTimings.stage3Duration
+    }
+    chatProcessStage.set(4)
+    stageTimings.stage4Start = Date.now()
+
     if(resendChat){
+        stageTimings.stage4Duration = Date.now() - stageTimings.stage4Start
+        
+        if(generationInfo.stageTiming) {
+            generationInfo.stageTiming.stage1 = stageTimings.stage1Duration
+            generationInfo.stageTiming.stage2 = stageTimings.stage2Duration
+            generationInfo.stageTiming.stage3 = stageTimings.stage3Duration
+            generationInfo.stageTiming.stage4 = stageTimings.stage4Duration
+        }
+        
+        const lastMessageIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1
+        if(lastMessageIndex >= 0 && DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo) {
+            DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo = generationInfo
+        }
+        
         doingChat.set(false)
         return await sendChat(chatProcessIndex, {
             signal: abortSignal
         })
     }
 
-    chatProcessStage.set(4)
+    if(DBState.db.notification){
+        try {
+            const permission = await Notification.requestPermission()
+            if(permission === 'granted'){
+                const noti = new Notification('Risuai', {
+                    body: result
+                })
+                noti.onclick = () => {
+                    window.focus()
+                }
+            }
+        } catch (error) {
+            
+        }
+    }
 
     peerSync()
 
@@ -1367,7 +1805,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
             }
 
             if(DBState.db.emotionProcesser === 'embedding'){
-                const hypaProcesser = new HypaProcesser('MiniLM')
+                const hypaProcesser = new HypaProcesser()
                 await hypaProcesser.addText(emotionList.map((v) => 'emotion:' + v))
                 let searched = (await hypaProcesser.similaritySearchScored(result)).map((v) => {
                     v[0] = v[0].replace("emotion:",'')
@@ -1465,15 +1903,21 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                 formated: promptbody,
                 bias: emobias,
                 currentChar: currentChar,
-                temperature: 0.4,
                 maxTokens: 30,
-            }, 'submodel', abortSignal)
+            }, 'emotion', abortSignal)
 
-            if(rq.type === 'fail' || rq.type === 'streaming' || rq.type === 'multiline'){
+            if(rq.type === 'fail'){
                 if(abortSignal.aborted){
                     return true
                 }
-                alertError(`${rq.result}`)
+                throwError(rq.result)
+                return true
+            }
+            if(rq.type === 'streaming' || rq.type === 'multiline'){
+                if(abortSignal.aborted){
+                    return true
+                }
+                throwError('Unexpected response type')
                 return true
             }
             else{
@@ -1514,7 +1958,7 @@ export async function sendChat(chatProcessIndex = -1,arg:{
                         emotionSelected = true
                     }
                 } catch (error) {
-                    alertError(language.errors.httpError + `${error}`)
+                    throwError(language.errors.httpError + `${error}`)
                     return true
                 }
             }
@@ -1525,17 +1969,17 @@ export async function sendChat(chatProcessIndex = -1,arg:{
         }
         else if(currentChar.viewScreen === 'imggen'){
             if(chatProcessIndex !== -1){
-                alertError("Stable diffusion in group chat is not supported")
+                throwError("Stable diffusion in group chat is not supported")
             }
 
             const msgs = DBState.db.characters[selectedChar].chats[selectedChat].message
             let msgStr = ''
             for(let i = (msgs.length - 1);i>=0;i--){
                 if(msgs[i].role === 'char'){
-                    msgStr = `character: ${msgs[i].data.replace(/\n/, ' ')} \n` + msgStr
+                    msgStr = `character: ${msgs[i].data.replace(/\n/g, ' ')} \n` + msgStr
                 }
                 else{
-                    msgStr = `user: ${msgs[i].data.replace(/\n/, ' ')} \n` + msgStr
+                    msgStr = `user: ${msgs[i].data.replace(/\n/g, ' ')} \n` + msgStr
                     break
                 }
             }
@@ -1543,6 +1987,20 @@ export async function sendChat(chatProcessIndex = -1,arg:{
 
             await stableDiff(currentChar, msgStr)
         }
+    }
+
+    stageTimings.stage4Duration = Date.now() - stageTimings.stage4Start
+    
+    if(generationInfo.stageTiming) {
+        generationInfo.stageTiming.stage1 = stageTimings.stage1Duration
+        generationInfo.stageTiming.stage2 = stageTimings.stage2Duration
+        generationInfo.stageTiming.stage3 = stageTimings.stage3Duration
+        generationInfo.stageTiming.stage4 = stageTimings.stage4Duration
+    }
+    
+    const lastMessageIndex = DBState.db.characters[selectedChar].chats[selectedChat].message.length - 1
+    if(lastMessageIndex >= 0 && DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo) {
+        DBState.db.characters[selectedChar].chats[selectedChat].message[lastMessageIndex].generationInfo = generationInfo
     }
 
     return true

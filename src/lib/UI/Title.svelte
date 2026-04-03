@@ -1,11 +1,9 @@
 <script lang="ts">
-    import { alertMd } from "src/ts/alert";
     
-    import { DBState } from 'src/ts/stores.svelte';
+import { DBState } from 'src/ts/stores.svelte';
     import { openURL } from "src/ts/globalApi.svelte";
-    import { sideBarStore } from "src/ts/stores.svelte";
-
-    let specialDay = $state('')
+    
+let specialDay = $state('')
     const today = new Date()
     if (today.getMonth() === 11 && today.getDate() >= 19 && today.getDate() <= 25) {
         specialDay = 'christmas'
@@ -38,48 +36,18 @@
 
     const onClick = () => {
         if(specialDay === 'newYear'){
-            const db = DBState.db
-            let messages = 0
-            let chats = 0
-            if(db.statistics?.newYear2024){
-                const markdown = `
-# Happy New Year!
-You've had:
-- Sent over ${db.statistics.newYear2024.messages.toLocaleString()} messages
-- Played over ${db.statistics.newYear2024.chats.toLocaleString()} chats
-*Statistics are approximate*
-                `
-                alertMd(markdown)
-                return
-            }
-            db.characters.map((c) => {
-                c.chats.map((chat) => {
-                    messages += chat.message.length
-                })
-                chats += c.chats.length
-            })
-            const markdown = `
-# Happy New Year!
-You've had:
-- Sent over ${messages.toLocaleString()} messages
-- Played over ${chats.toLocaleString()} chats
-*Statistics are approximate*
-            `
-            db.statistics.newYear2024 = {
-                messages,
-                chats
-            }
-            alertMd(markdown)
+
         }
     }
 
 </script>
 
+
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <h2 class="text-4xl text-textcolor mb-0 mt-6 font-black relative" class:text-bordered={specialDay === 'newYear'} onclick={onClick}>
     {#if specialDay === 'midAutumn'}
-        <span class="text-amber-400">🐉RisuAI🐉</span>
+        <span class="text-amber-400">🐉Risuai🐉</span>
     {:else if specialDay === 'chuseok'}
         <div class="flex">
             <span class="text-blue-500">R</span>
@@ -90,7 +58,7 @@ You've had:
             <span class="text-blue-500">I</span>
         </div>
     {:else}
-        RisuAI
+        Risuai
     {/if}
     {#if specialDay === 'christmas'}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -132,7 +100,7 @@ You've had:
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <span class="text-2xl font-extralight italic text-amber-400 hover:text-amber-600 cursor-pointer transition" role="button" tabindex="-1" onclick={() => {
             openURL('https://risuai.net')
-        }}>Happy 1st Anniversary!</span>
+        }}>Happy 2nd Anniversary!</span>
     </h1>
 {/if}
 {#if clicks >= 5}

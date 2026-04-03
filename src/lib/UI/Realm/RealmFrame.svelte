@@ -57,25 +57,29 @@
             data: ArrayBuffer,
             name: ArrayBuffer
         }
+
+        const toArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
+            return new Uint8Array(bytes).buffer
+        }
         
         if($ShowRealmFrameStore.startsWith('preset')){
             const predata = await downloadPreset(Number($ShowRealmFrameStore.split(':')[1]), 'return')
             const encodedPredata = predata.buf
-            const encodedPredataName = new TextEncoder().encode(predata.data.name + '.risupreset')
+            const encodedPredataName = new TextEncoder().encode(predata.data.name + '.risup')
             data = {
-                data: encodedPredata.buffer,
-                name: encodedPredataName.buffer
+                data: toArrayBuffer(encodedPredata),
+                name: toArrayBuffer(encodedPredataName)
             }
         }
         else if($ShowRealmFrameStore.startsWith('module')){
             const predata = DBState.db.modules[Number($ShowRealmFrameStore.split(':')[1])]
-            //@ts-ignore
+            //@ts-expect-error adding type field for Realm export, not defined in module type
             predata.type = 'risuModule'
             const encodedPredata = new TextEncoder().encode(JSON.stringify(predata))
             const encodedPredataName = new TextEncoder().encode(predata.name + '.json')
             data = {
-                data: encodedPredata.buffer,
-                name: encodedPredataName.buffer
+                data: toArrayBuffer(encodedPredata),
+                name: toArrayBuffer(encodedPredataName)
             }
         }
         else{

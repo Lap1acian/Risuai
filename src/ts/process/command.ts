@@ -1,9 +1,9 @@
 import { get } from "svelte/store";
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentChat, setDatabase } from "../storage/database.svelte";
 import { selectedCharID } from "../stores.svelte";
-import { alertInput, alertMd, alertNormal, alertSelect, alertToast } from "../alert";
+import { alertInput, alertMd, alertNormal, alertSelect } from "../alert";
 import { sayTTS } from "./tts";
-import { risuChatParser } from "../parser.svelte";
+import { risuChatParser } from "../parser/parser.svelte";
 import { sendChat } from "./index.svelte";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
 import { runTrigger } from "./triggers";
@@ -99,6 +99,7 @@ async function processCommand(command:string, pipe:string):Promise<false | strin
                 //NOT IMPLEMENTED
                 return pipe
             }
+            return pipe
         }
         case 'send': {
             currentChat.message.push({

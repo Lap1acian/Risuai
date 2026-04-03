@@ -1,4 +1,4 @@
-import { writeInlayImage } from "./files/image";
+import { writeInlayImage } from "./files/inlays";
 import type { character } from "../storage/database.svelte";
 import { generateAIImage } from "./stableDiff";
 
@@ -26,7 +26,7 @@ export function runInlayScreen(char:character, data:string):{text:string, promis
                                 const imgHTML = new Image()
                                 imgHTML.src = v
                                 const inlay = await writeInlayImage(imgHTML)
-                                return inlay
+                                return `{{inlay::${inlay}}}`
                             })())
                             return match
                         })

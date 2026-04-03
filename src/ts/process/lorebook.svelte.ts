@@ -1,14 +1,16 @@
 import { get } from "svelte/store";
+import { getChatVar, setChatVar } from '../parser/chatVar.svelte';
 import {selectedCharID} from '../stores.svelte'
 import { type Message, type loreBook } from "../storage/database.svelte";
 import { DBState } from '../stores.svelte';
 import { tokenize } from "../tokenizer";
-import { checkNullish, findCharacterbyId, selectSingleFile } from "../util";
+import { findCharacterbyId, pickHashRand, selectSingleFile } from "../util";
 import { alertError, alertNormal } from "../alert";
 import { language } from "../../lang";
 import { downloadFile } from "../globalApi.svelte";
 import { getModuleLorebooks } from "./modules";
 import { CCardLib } from "@risuai/ccardlib";
+import { v4 } from "uuid";
 
 export function addLorebook(type:number) {
     const selectedID = get(selectedCharID)
@@ -39,6 +41,36 @@ export function addLorebook(type:number) {
     }
 }
 
+export function addLorebookFolder(type:number) {
+    const selectedID = get(selectedCharID)
+    const id = v4()
+    if(type === 0){
+        DBState.db.characters[selectedID].globalLore.push({
+            key: '\uf000folder:' + id,
+            comment: `New Folder`,
+            content: '',
+            mode: 'folder',
+            insertorder: 100,
+            alwaysActive: false,
+            secondkey: "",
+            selective: false,
+        })
+    }
+    else{
+        const page = DBState.db.characters[selectedID].chatPage
+        DBState.db.characters[selectedID].chats[page].localLore.push({
+            key: '\uf000folder:' + id,
+            comment: `New Folder`,
+            content: '',
+            mode: 'folder',
+            insertorder: 100,
+            alwaysActive: false,
+            secondkey: "",
+            selective: false,
+        })
+    }
+}
+
 export async function loadLoreBookV3Prompt(){
     const selectedID = get(selectedCharID)
     const char = DBState.db.characters[selectedID]
@@ -53,78 +85,139 @@ export async function loadLoreBookV3Prompt(){
     const fullWordMatchingSetting = char.loreSettings?.fullWordMatching ?? false
     const chatLength = currentChat.length + 1 //includes first message
     const recursiveScanning = char.loreSettings?.recursiveScanning ?? true
-    let recursiveAdditionalPrompt = ''
+    let recursivePrompt:{
+        prompt: string,
+        source: string,
+        data: string
+    }[] = []
+    let matchLog:{
+        prompt: string,
+        source: string
+        activated: string
+    }[] = []
 
     const searchMatch = (messages:Message[],arg:{
         keys:string[],
         searchDepth:number,
         regex:boolean
         fullWordMatching:boolean
-        recursiveAdditionalPrompt:string,
         all?:boolean
+        dontSearchWhenRecursive: boolean
     }) => {
         const sliced = messages.slice(messages.length - arg.searchDepth,messages.length)
-        arg.keys = arg.keys.map(key => key.trim()).filter(key => key.length > 0)
-        let mText = '\x01' +  sliced.map((msg) => {
+        const newKeys = []
+        for (const key of arg.keys) {
+            const trimmed = key.trim()
+            if (trimmed.length > 0) {
+                newKeys.push(trimmed)
+            }
+        }
+        arg.keys = newKeys
+        let mList:{
+            source:string
+            prompt:string
+            data:string
+        }[] = sliced.map((msg, i) => {
             if(msg.role === 'user'){
-                return `{{${DBState.db.username}}}:` + msg.data
+                return {
+                    source: `message ${i} by user`,
+                    prompt: `\x01{{${DBState.db.username}}}:` + msg.data + '\x01',
+                    data: msg.data
+                }
             }
             else{
-                return `{{${msg.name ?? (msg.saying ? findCharacterbyId(msg.saying)?.name : null) ?? char.name}}}:` + msg.data
-            }
-        }).join('\x01')
-        if(arg.recursiveAdditionalPrompt){
-            mText += arg.recursiveAdditionalPrompt
-        }
-        if(arg.regex){
-            for(const regexString of arg.keys){
-                if(!regexString.startsWith('/')){
-                    return false
+                return {
+                    source: `message ${i} by char`,
+                    prompt: `\x01{{${msg.name ?? (msg.saying ? findCharacterbyId(msg.saying)?.name : null) ?? char.name}}}:` + msg.data + '\x01',
+                    data: msg.data
                 }
-                const regexFlag = regexString.split('/').pop()
-                if(regexFlag){
-                    arg.keys[0] = regexString.replace('/'+regexFlag,'')
-                    try {
-                        const regex = new RegExp(arg.keys[0],regexFlag)
-                        return regex.test(mText)
-                    } catch (error) {
+            }
+        }).concat(
+            arg.dontSearchWhenRecursive ? [] : recursivePrompt.map((msg) => {
+                return {
+                    source: 'lorebook ' + msg.source,
+                    prompt: msg.prompt,
+                    data: msg.data
+                }
+            }))    
+
+        if(arg.regex){
+            for(const mText of mList){
+                for(const regexString of arg.keys){
+                    if(!regexString.startsWith('/')){
                         return false
                     }
+                    const regexFlag = regexString.split('/').pop()
+                    if(regexFlag){
+                        arg.keys[0] = regexString.replace('/'+regexFlag,'')
+                        try {
+                            const regex = new RegExp(arg.keys[0],regexFlag)
+                            const d = regex.test(mText.data)
+                            if(d){
+                                matchLog.push({
+                                    prompt: mText.prompt,
+                                    source: mText.source,
+                                    activated: regexString
+                                })
+                                return true
+                            }
+                        } catch (error) {
+                            return false
+                        }
+                    }
                 }
-                return false
             }
+            return false
         }
 
-        mText = mText.toLocaleLowerCase()
-        mText = mText.replace(/\{\{\/\/(.+?)\}\}/g,'').replace(/\{\{comment:(.+?)\}\}/g,'')
+        mList = mList.map((m) => {
+            return {
+                source: m.source,
+                prompt: m.prompt.toLocaleLowerCase().replace(/\{\{\/\/(.+?)\}\}/g,'').replace(/\{\{comment:(.+?)\}\}/g,''),
+                data: m.data.toLocaleLowerCase().replace(/\{\{\/\/(.+?)\}\}/g,'').replace(/\{\{comment:(.+?)\}\}/g,'')
+            }
+        })
 
         let allMode = arg.all ?? false
         let allModeMatched = true
 
-        if(arg.fullWordMatching){
-            const splited = mText.split(' ')
-            for(const key of arg.keys){
-                if(splited.includes(key.toLocaleLowerCase())){
-                    if(!allMode){
-                        return true
+        for(const m of mList){
+            let mText = m.data
+            if(arg.fullWordMatching){
+                const splited = mText.split(' ')
+                for(const key of arg.keys){
+                    if(splited.includes(key.toLocaleLowerCase())){
+                        matchLog.push({
+                            prompt: m.prompt,
+                            source: m.source,
+                            activated: key
+                        })
+                        if(!allMode){
+                            return true
+                        }
                     }
-                }
-                else if(allMode){
-                    allModeMatched = false
+                    else if(allMode){
+                        allModeMatched = false
+                    }
                 }
             }
-        }
-        else{
-            mText = mText.replace(/ /g,'')
-            for(const key of arg.keys){
-                const realKey = key.toLocaleLowerCase().replace(/ /g,'')
-                if(mText.includes(realKey)){
-                    if(!allMode){
-                        return true
+            else{
+                mText = mText.replace(/ /g,'')
+                for(const key of arg.keys){
+                    const realKey = key.toLocaleLowerCase().replace(/ /g,'')
+                    if(mText.includes(realKey)){
+                        matchLog.push({
+                            prompt: m.prompt,
+                            source: m.source,
+                            activated: key
+                        })
+                        if(!allMode){
+                            return true
+                        }
                     }
-                }
-                else if(allMode){
-                    allModeMatched = false
+                    else if(allMode){
+                        allModeMatched = false
+                    }
                 }
             }
         }
@@ -144,10 +237,19 @@ export async function loadLoreBookV3Prompt(){
         order:number
         tokens:number
         priority:number
+        source:string
+        inject:{
+            operation:'append'|'prepend'|'replace',
+            location:string,
+            param:string
+            lore:boolean
+        }|null
     }[] = []
     let activatedIndexes:number[] = []
     let disabledUIPrompts:string[] = []
     let matchTimes = 0
+    let keepActivateAfterMatch = false
+    let dontActivateAfterMatch = false
     while(matching){
         matching = false
         for(let i=0;i<fullLore.length;i++){
@@ -159,6 +261,12 @@ export async function loadLoreBookV3Prompt(){
             }
             let activated = true
             let pos = ''
+            let inject:{
+                operation:'append'|'prepend'|'replace',
+                location:string,
+                param:string
+                lore:boolean
+            } = null
             let depth = 0
             let scanDepth = loreDepth
             let order = fullLore[i].insertorder
@@ -171,6 +279,23 @@ export async function loadLoreBookV3Prompt(){
                 all?:boolean
             }[] = []
             let fullWordMatching = fullWordMatchingSetting
+            let dontSearchWhenRecursive = false
+            
+            if(fullLore[i].mode === 'child'){
+                activated = false
+                for(let j=0;j<i;j++){
+                    if(fullLore[j].id === fullLore[i].id){
+                        if(!activatedIndexes.includes(j)){
+                            fullLore[i].comment = fullLore[j].comment
+                            fullLore[i].content = fullLore[j].content
+                            fullLore[i].alwaysActive = true
+                            activated = true
+                        }
+                        break
+                    }
+                }
+            }
+            let itemRecursive:'global'|true|false = 'global'
             const content = CCardLib.decorator.parse(fullLore[i].content, (name, arg) => {
                 switch(name){
                     case 'end':{
@@ -199,11 +324,23 @@ export async function loadLoreBookV3Prompt(){
                         return
                     }
                     case 'keep_activate_after_match':{
-                        //TODO
+                        const vara = getChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()))
+                        if(vara === 'true'){
+                            forceState = 'activate'
+                        }
+                        else{
+                            keepActivateAfterMatch = true
+                        }
                         return false
                     }
                     case 'dont_activate_after_match': {
-                        //TODO
+                        const vara = getChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()))
+                        if(vara === 'true'){
+                            forceState = 'deactivate'
+                        }
+                        else{
+                            dontActivateAfterMatch = true
+                        }
                         return false
                     }
                     case 'depth':
@@ -241,6 +378,7 @@ export async function loadLoreBookV3Prompt(){
                         if(((char.chats[page].fmIndex ?? -1) + 1) !== int){
                             activated = false
                         }
+                        return
                     }
                     case 'position':{
                         if(arg[0].startsWith('pt_') || ["after_desc", "before_desc", "personality", "scenario"].includes(arg[0])){
@@ -248,6 +386,50 @@ export async function loadLoreBookV3Prompt(){
                             return
                         }
                         return false
+                    }
+                    case 'inject_lore':{
+                        inject ??= {
+                            operation: 'append',
+                            location: '',
+                            param: '',
+                            lore: true
+                        }
+                        inject.location = arg.join(' ')
+                        inject.lore = true
+                        return
+                    }
+                    case 'inject_at':{
+                        inject??= {
+                            operation: 'append',
+                            location: '',
+                            param: '',
+                            lore: false
+                        }
+                        inject.location = arg.join(' ')
+                        inject.lore = false
+                        return
+                    }
+                    case 'inject_replace':{
+                        inject??= {
+                            operation: 'replace',
+                            location: '',
+                            param: '',
+                            lore: false
+                        }
+                        inject.operation = 'replace'
+                        inject.param = arg.join(' ')
+                        return
+                    }
+                    case 'inject_prepend':{
+                        inject??= {
+                            operation: 'prepend',
+                            location: '',
+                            param: '',
+                            lore: false
+                        }
+                        inject.operation = 'prepend'
+                        inject.param = arg.join(' ')
+                        return
                     }
                     case 'ignore_on_max_context':{
                         priority = -1000
@@ -306,9 +488,23 @@ export async function loadLoreBookV3Prompt(){
                         if(Math.random() * 100 > parseInt(arg[0])){
                             activated = false
                         }
+                        return
                     }
                     case 'priority':{
                         priority = parseInt(arg[0])
+                        return
+                    }
+                    //We can already do it with search depth, but its more readable and performant this way
+                    case 'unrecursive':{
+                        itemRecursive = false
+                        return
+                    }
+                    case 'recursive':{
+                        itemRecursive = true
+                        return
+                    }
+                    case 'no_recursive_search':{
+                        dontSearchWhenRecursive = true
                         return
                     }
                     default:{
@@ -340,8 +536,8 @@ export async function loadLoreBookV3Prompt(){
                         searchDepth: scanDepth,
                         regex: fullLore[i].useRegex,
                         fullWordMatching: fullWordMatching,
-                        recursiveAdditionalPrompt: recursiveAdditionalPrompt,
-                        all: query.all
+                        all: query.all,
+                        dontSearchWhenRecursive: dontSearchWhenRecursive
                     })
                     if(query.negative){
                         if(result){
@@ -373,12 +569,32 @@ export async function loadLoreBookV3Prompt(){
                     role: role,
                     order: order,
                     tokens: await tokenize(content),
-                    priority: priority
+                    priority: priority,
+                    source: fullLore[i].comment || `lorebook ${i}`,
+                    inject: inject ?? null
                 })
                 activatedIndexes.push(i)
-                if(recursiveScanning){
+
+                if(keepActivateAfterMatch){
+                    setChatVar('__internal_ka_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                }
+                if(dontActivateAfterMatch){
+                    setChatVar('__internal_da_' + (fullLore[i].id ?? pickHashRand(5555,fullLore[i].content).toString()), 'true')
+                }
+
+
+                let recursive = recursiveScanning
+                if(itemRecursive !== 'global'){
+                    recursive = itemRecursive
+                }
+
+                if(recursive){
                     matching = true
-                    recursiveAdditionalPrompt += content + '\n\n'
+                    recursivePrompt.push({
+                        prompt: content,
+                        data: content,
+                        source: fullLore[i].comment || `lorebook ${i}`,
+                    })
                 }
             }
         }
@@ -398,12 +614,48 @@ export async function loadLoreBookV3Prompt(){
         return false
     })
 
-    const activesResorted = activesFiltered.sort((a,b) => {
+    let activesResorted = activesFiltered.sort((a,b) => {
         return b.order - a.order
     })
 
+
+    const loreinjectionLores = activesResorted.filter((act) => {
+        return act?.inject?.lore
+    })
+
+    activesResorted = activesResorted.filter((act) => {
+        return !act?.inject?.lore
+    })
+
+    //I know this will make token count wrong, but performance is more important here
+
+    console.log('loreinjectionLores', loreinjectionLores)
+    for(const lore of loreinjectionLores){
+        const foundLoreIndex = activesResorted.findIndex((l) => {
+            return l.source === lore.inject.location
+        })
+        if(foundLoreIndex !== -1){
+            const foundLore = activesResorted[foundLoreIndex]
+            switch(lore.inject.operation){
+                case 'append':{
+                    foundLore.prompt += ' ' + lore.prompt
+                    break
+                }
+                case 'prepend':{
+                    foundLore.prompt = lore.prompt + ' ' + foundLore.prompt
+                    break
+                }
+                case 'replace':{
+                    foundLore.prompt = foundLore.prompt.replace(lore.inject.param, lore.prompt)
+                    break
+                }
+            }
+        }
+    }
+
     return {
-        actives: activesResorted.reverse()
+        actives: activesResorted.reverse(),
+        matchLog: matchLog,
     }
 
 }
@@ -440,11 +692,11 @@ export async function importLoreBook(mode:'global'|'local'|'sglobal'){
             DBState.db.characters[selectedID].chats[page].localLore = lore
         }
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
     }
 }
 
-interface CCLorebook{
+export interface CCLorebook{
     key:string[]
     comment:string
     content:string
@@ -504,6 +756,6 @@ export async function exportLoreBook(mode:'global'|'local'|'sglobal'){
 
         alertNormal(language.successExport)
     } catch (error) {
-        alertError(`${error}`)
+        alertError(error)
     }
 }

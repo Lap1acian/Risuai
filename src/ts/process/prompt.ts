@@ -1,10 +1,9 @@
-import { get } from "svelte/store";
 import { tokenizeAccurate } from "../tokenizer";
-import { getDatabase, presetTemplate, setDatabase, type Database } from "../storage/database.svelte";
+import { getDatabase, presetTemplate, setDatabase } from "../storage/database.svelte";
 import { alertError, alertNormal } from "../alert";
 import type { OobaChatCompletionRequestParams } from "../model/ooba";
 
-export type PromptItem = PromptItemPlain|PromptItemTyped|PromptItemChat|PromptItemAuthorNote;
+export type PromptItem = PromptItemPlain|PromptItemTyped|PromptItemChat|PromptItemAuthorNote|PromptItemChatML|PromptItemCache
 export type PromptType = PromptItem['type'];
 export type PromptSettings = {
     assistantPrefill: string
@@ -14,6 +13,7 @@ export type PromptSettings = {
     utilOverride: boolean
     customChainOfThought?: boolean
     maxThoughtTagDepth?: number
+    trimStartNewChat?: boolean
 }
 
 export interface PromptItemPlain {
@@ -21,17 +21,26 @@ export interface PromptItemPlain {
     type2: 'normal'|'globalNote'|'main'
     text: string;
     role: 'user'|'bot'|'system';
+    name?: string
+}
+
+export interface PromptItemChatML {
+    type: 'chatML'
+    text: string
+    name?: string
 }
 
 export interface PromptItemTyped {
     type: 'persona'|'description'|'lorebook'|'postEverything'|'memory'
-    innerFormat?: string
+    innerFormat?: string,
+    name?: string
 }
 
 export interface PromptItemAuthorNote {
     type : 'authornote'
     innerFormat?: string
     defaultText?: string
+    name?: string
 }
 
 
@@ -40,6 +49,15 @@ export interface PromptItemChat {
     rangeStart: number;
     rangeEnd: number|'end';
     chatAsOriginalOnSystem?: boolean;
+    name?: string
+}
+
+export interface PromptItemCache {
+    type: 'cache';
+    name: string
+    depth: number
+    role: 'user'|'assistant'|'system'|'all'
+
 }
 
 export async function tokenizePreset(prompts:PromptItem[], consti:boolean = false){
@@ -128,7 +146,7 @@ export function stChatConvert(pre:any){
         return pre.prompts.find((p:any) => p.identifier === identifier)
     }
 
-    for(const prompt of pre?.prompt_order?.[0]?.order){
+    for(const prompt of pre?.prompt_order?.[0]?.order ?? []){
         if(!prompt?.enabled){
             continue
         }
@@ -318,11 +336,11 @@ export function promptConvertion(files:{ name: string, content: string, type:str
             }
             let multiplier = arg.multiplier ?? 1
             if(samplers.includes(getname)){
-                //@ts-ignore
+                //@ts-expect-error dynamic key access on preset with value from parsed JSON
                 preset[setname] = data[getname] * multiplier
             }
             else{
-                // @ts-ignore
+                //@ts-expect-error dynamic key assignment to preset, -1000 indicates unset sampler
                 preset[setname] = -1000
             }
     

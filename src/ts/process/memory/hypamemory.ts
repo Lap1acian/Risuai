@@ -1,24 +1,59 @@
 import localforage from "localforage";
 import { globalFetch } from "src/ts/globalApi.svelte";
 import { runEmbedding } from "../transformers";
-import { alertError } from "src/ts/alert";
 import { appendLastPath } from "src/ts/util";
+import { getDatabase } from "src/ts/storage/database.svelte";
 
+export type HypaModel = 'custom'|'ada'|'openai3small'|'openai3large'|'MiniLM'|'MiniLMGPU'|'nomic'|'nomicGPU'|'bgeSmallEn'|'bgeSmallEnGPU'|'bgem3'|'bgem3GPU'|'multiMiniLM'|'multiMiniLMGPU'|'bgeM3Ko'|'bgeM3KoGPU'|'voyageContext3'
+
+// In a typical environment, bge-m3 is a heavy model.
+// If your GPU can't handle this model, you'll see errror below.
+// Failed to execute 'mapAsync' on 'GPUBuffer': [Device] is lost
+export const localModels = {
+    models: {
+        'MiniLM':'Xenova/all-MiniLM-L6-v2',
+        'MiniLMGPU': "Xenova/all-MiniLM-L6-v2",
+        'nomic':'nomic-ai/nomic-embed-text-v1.5',
+        'nomicGPU':'nomic-ai/nomic-embed-text-v1.5',
+        'bgeSmallEn': 'Xenova/bge-small-en-v1.5',
+        'bgeSmallEnGPU': 'Xenova/bge-small-en-v1.5',
+        'bgem3': 'Xenova/bge-m3',
+        'bgem3GPU': 'Xenova/bge-m3',
+        'multiMiniLM': 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+        'multiMiniLMGPU': 'Xenova/paraphrase-multilingual-MiniLM-L12-v2',
+        'bgeM3Ko': 'HyperBlaze/BGE-m3-ko',
+        'bgeM3KoGPU': 'HyperBlaze/BGE-m3-ko',
+    },
+    gpuModels:[
+        'MiniLMGPU',
+        'nomicGPU',
+        'bgeSmallEnGPU',
+        'bgem3GPU',
+        'multiMiniLMGPU',
+        'bgeM3KoGPU',
+    ]
+}
 
 export class HypaProcesser{
     oaikey:string
     vectors:memoryVector[]
     forage:LocalForage
-    model:'ada'|'MiniLM'|'nomic'|'custom'
+    model:HypaModel
     customEmbeddingUrl:string
 
-    constructor(model:'ada'|'MiniLM'|'nomic'|'custom',customEmbeddingUrl?:string){
+    constructor(model:HypaModel|'auto' = 'auto',customEmbeddingUrl?:string){
         this.forage = localforage.createInstance({
             name: "hypaVector"
         })
         this.vectors = []
-        this.model = model
-        this.customEmbeddingUrl = customEmbeddingUrl
+        const db = getDatabase()
+        if(model === 'auto'){
+            this.model = db.hypaModel || 'MiniLM'
+        }
+        else{
+            this.model = model
+        }
+        this.customEmbeddingUrl = customEmbeddingUrl?.trim() || db.hypaCustomSettings?.url?.trim() || ""
     }
 
     async embedDocuments(texts: string[]): Promise<VectorArray[]> {
@@ -29,7 +64,7 @@ export class HypaProcesser{
         for (let i = 0; i < subPrompts.length; i += 1) {
           const input = subPrompts[i];
     
-          const data = await this.getEmbeds(input)
+          const data = await this.getEmbeds(input, 'document')
     
           embeddings.push(...data);
         }
@@ -38,10 +73,40 @@ export class HypaProcesser{
     }
     
     
-    async getEmbeds(input:string[]|string):Promise<VectorArray[]> {
-        if(this.model === 'MiniLM' || this.model === 'nomic'){
+    async getEmbeds(input:string[]|string, inputType:'query'|'document' = 'query'):Promise<VectorArray[]> {
+        if(this.model === 'voyageContext3'){
+            const db = getDatabase()
+            const apiKey = db.voyageApiKey?.trim()
+            if(!apiKey){
+                throw new Error('Voyage Context 3 requires a Voyage API Key')
+            }
+
             const inputs:string[] = Array.isArray(input) ? input : [input]
-            let results:Float32Array[] = await runEmbedding(inputs, this.model === 'nomic' ? 'nomic-ai/nomic-embed-text-v1.5' : 'Xenova/all-MiniLM-L6-v2')
+            const gf = await globalFetch("https://api.voyageai.com/v1/contextualizedembeddings", {
+                headers: {
+                    "Authorization": "Bearer " + apiKey,
+                    "Content-Type": "application/json"
+                },
+                body: {
+                    "inputs": inputs.map(s => [s]),
+                    "model": "voyage-context-3",
+                    "input_type": inputType
+                }
+            })
+
+            if(!gf.ok || !gf.data.data){
+                throw new Error(JSON.stringify(gf.data))
+            }
+
+            const result:VectorArray[] = []
+            for(let i=0;i<gf.data.data.length;i++){
+                result.push(gf.data.data[i].data[0].embedding)
+            }
+            return result
+        }
+        if(Object.keys(localModels.models).includes(this.model)){
+            const inputs:string[] = Array.isArray(input) ? input : [input]
+            let results:Float32Array[] = await runEmbedding(inputs, localModels.models[this.model], localModels.gpuModels.includes(this.model) ? 'webgpu' : 'wasm')
             return results
         }
         let gf = null;
@@ -51,21 +116,35 @@ export class HypaProcesser{
             }
             const {customEmbeddingUrl} = this
             const replaceUrl = customEmbeddingUrl.endsWith('/embeddings')?customEmbeddingUrl:appendLastPath(customEmbeddingUrl,'embeddings')
-            
-            gf = await globalFetch(replaceUrl.toString(), {
-                body:{
-                    "input": input
-                },
-            })
-        }
-        if(this.model === 'ada'){
-            gf = await globalFetch("https://api.openai.com/v1/embeddings", {
+
+            const db = getDatabase()
+            const fetchArgs = {
                 headers: {
-                "Authorization": "Bearer " + this.oaikey
+                    ...(db.hypaCustomSettings?.key?.trim() ? {"Authorization": "Bearer " + db.hypaCustomSettings.key.trim()} : {})
                 },
                 body: {
-                "input": input,
-                "model": "text-embedding-ada-002"
+                    "input": input,
+                    ...(db.hypaCustomSettings?.model?.trim() ? {"model": db.hypaCustomSettings.model.trim()} : {})
+                }
+            };
+ 
+            gf = await globalFetch(replaceUrl.toString(), fetchArgs)
+        }
+        if(this.model === 'ada' || this.model === 'openai3small' || this.model === 'openai3large'){
+            const db = getDatabase()
+            const models = {
+                'ada':'text-embedding-ada-002',
+                'openai3small':'text-embedding-3-small',
+                'openai3large':'text-embedding-3-large'
+            }
+
+            gf = await globalFetch("https://api.openai.com/v1/embeddings", {
+                headers: {
+                    "Authorization": "Bearer " + (this.oaikey?.trim() || db.supaMemoryKey?.trim())
+                },
+                body: {
+                    "input": input,
+                    "model": models[this.model]
                 }
             })
         }
@@ -73,7 +152,7 @@ export class HypaProcesser{
     
     
         if(!gf.ok){
-            throw gf.data
+            throw JSON.stringify(gf.data)
         }
     
         const result:number[][] = []
@@ -95,9 +174,11 @@ export class HypaProcesser{
     }
     
     async addText(texts:string[]) {
+        const db = getDatabase()
+        const suffix = (this.model === 'custom' && db.hypaCustomSettings?.model?.trim()) ? `-${db.hypaCustomSettings.model.trim()}` : ""
 
         for(let i=0;i<texts.length;i++){
-            const itm:memoryVector = await this.forage.getItem(texts[i] + '|' + this.model)
+            const itm:memoryVector = await this.forage.getItem(texts[i] + '|' + this.model + suffix)
             if(itm){
                 itm.alreadySaved = true
                 this.vectors.push(itm)
@@ -126,7 +207,7 @@ export class HypaProcesser{
         for(let i=0;i<memoryVectors.length;i++){
             const vec = memoryVectors[i]
             if(!vec.alreadySaved){
-                await this.forage.setItem(texts[i] + '|' + this.model, vec)
+                await this.forage.setItem(texts[i] + '|' + this.model + suffix, vec)
             }
         }
 
@@ -139,17 +220,17 @@ export class HypaProcesser{
     }
 
     async similaritySearchScored(query: string) {
-        const results = await this.similaritySearchVectorWithScore((await this.getEmbeds(query))[0],);
-        return results
+        return await this.similaritySearchVectorWithScore((await this.getEmbeds(query))[0],);
     }
 
-    private async similaritySearchVectorWithScore(
+    private similaritySearchVectorWithScore(
         query: VectorArray,
-      ): Promise<[string, number][]> {
+      ): [string, number][] {
           const memoryVectors = this.vectors
+          const sim = similarity
           const searches = memoryVectors
                 .map((vector, index) => ({
-                    similarity: similarity(query, vector.embedding),
+                    similarity: sim(query, vector.embedding),
                     index,
                 }))
                 .sort((a, b) => (a.similarity > b.similarity ? -1 : 0))
@@ -166,7 +247,8 @@ export class HypaProcesser{
         return similarity(query1, query2)
     }
 }
-function similarity(a:VectorArray, b:VectorArray) {    
+
+export function similarity(a:VectorArray, b:VectorArray) {
     let dot = 0;
     for(let i=0;i<a.length;i++){
         dot += a[i] * b[i]
@@ -174,9 +256,31 @@ function similarity(a:VectorArray, b:VectorArray) {
     return dot
 }
 
-type VectorArray = number[]|Float32Array
+export function cosineSimilarity(a:VectorArray, b:VectorArray):number {
+    let dot = 0;
+    let magA = 0;
+    let magB = 0;
+    for(let i=0;i<a.length;i++){
+        dot += a[i] * b[i];
+        magA += a[i] * a[i];
+        magB += b[i] * b[i];
+    }
+    return dot / (Math.sqrt(magA) * Math.sqrt(magB));
+}
 
-type memoryVector = {
+export function contextHash(texts: string[]): string {
+    let h = 0x811c9dc5
+    const s = texts.join('\0')
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i)
+        h = Math.imul(h, 0x01000193)
+    }
+    return (h >>> 0).toString(36)
+}
+
+export type VectorArray = number[]|Float32Array
+
+export type memoryVector = {
     embedding:number[]|Float32Array,
     content:string,
     alreadySaved?:boolean
